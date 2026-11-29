@@ -33,6 +33,12 @@ interface ScanRepository {
      * Verified first. Used to show one row per network but still list each radio on the details screen.
      */
     fun accessPointsOf(network: NetworkUi): List<NetworkUi> = listOf(network)
+
+    /**
+     * BSSIDs (lowercase) the latest scan actually observed, or null when that isn't known (no scan yet, demo data).
+     * Lets screens tell a scanned access point from the connected one filled in from Android's connection info.
+     */
+    fun latestScanBssids(): Set<String>? = null
 }
 
 interface QrVerifier {
