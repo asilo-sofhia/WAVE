@@ -1,5 +1,23 @@
 package com.example.wave.ui.screens.monitor
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.stateDescription
+import com.example.wave.model.ConnectionDetails
+import com.example.wave.ui.components.DetailRow
+import com.example.wave.ui.components.connectionRows
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.delay
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -169,7 +187,7 @@ fun MonitorRoute(
     MonitorScreen(state = state, onDisconnectNow = onDisconnectNow, onOpenTab = onOpenTab, onOpenNetwork = onOpenNetwork)
 }
 
-// ---- Screen (layout follows docs/mockups/5 - Monitor Screen.png; one page, never scrolls) ----
+// ---- Screen (layout follows docs/mockups/5 - Monitor Screen.png) ----
 
 @Composable
 fun MonitorScreen(
@@ -208,52 +226,66 @@ fun MonitorScreen(
                     Spacer(Modifier.height(Spacing.m))
                     ToolRow(R.drawable.ic_wifi, "Nearby Networks", { onOpenTab(Tab.NETWORKS) }, subtitle = "Find a verified network.")
                 }
-                is MonitorUiState.Connected -> {
-                    val network = state.effective
-                    val registry = state.network.verdict.style()
-                    // Not run: "Skipped" for a Warning network, "Not needed" for an Unknown one (Verified only).
-                    val exit = state.exitPath?.style()
-                        ?: NotCheckedStyle.copy(label = if (network.verdict == Verdict.WARNING) "Skipped" else "Not needed")
-                    MonitorHero(
-                        mood = state.mood,
-                        connected = true,
-                        pill = {
+                is MonitorUiState.Connected -> BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                    // Collapsed, the page fits the screen exactly, as before. The hero and the details card get fixed
+                    // heights computed from the viewport (1.3 : 1, like the old weights), so expanding Advanced
+                    // Connection Details only adds height at the bottom: the content scrolls, nothing shrinks.
+                    val density = LocalDensity.current
+                    var advancedHeaderPx by remember { mutableIntStateOf(0) }
+                    val advancedCollapsed = if (advancedHeaderPx > 0) with(density) { advancedHeaderPx.toDp() } + ADVANCED_PADDING * 2 else 60.dp
+                    val shared = (maxHeight - Spacing.m * 2 - advancedCollapsed).coerceAtLeast(0.dp)
+                    val heroHeight = shared * (1.3f / 2.3f)
+                    val detailsHeight = shared * (1f / 2.3f)
+                    val scroll = rememberScrollState()
+                    Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                        val network = state.effective
+                        val registry = state.network.verdict.style()
+                        // Not run: "Skipped" for a Warning network, "Not needed" for an Unknown one (Verified only).
+                        val exit = state.exitPath?.style()
+                            ?: NotCheckedStyle.copy(label = if (network.verdict == Verdict.WARNING) "Skipped" else "Not needed")
+                        MonitorHero(
+                            mood = state.mood,
+                            connected = true,
+                            pill = {
+                                if (state.unsafe) {
+                                    ConnectionPill("Connected · not safe", WarningFg, WarningBg)
+                                } else {
+                                    ConnectionPill("Connected", VerifiedFg, VerifiedBg)
+                                }
+                            },
+                            title = network.ssid,
+                            subtitle = when {
+                                state.unsafe -> "This connection is not safe."
+                                network.verdict == Verdict.UNKNOWN -> "WAVE can't verify this network."
+                                state.exitPath == ExitPathStatus.PASSED -> "All checks passed. You're safe."
+                                state.exitPath == ExitPathStatus.UNREACHABLE -> "WAVE's server can't be reached. Don't enter passwords yet."
+                                else -> "Your connection is being analyzed."
+                            },
+                            // Hero and details share the page; the hero gets a bit more so Wavey stays the focus.
+                            modifier = Modifier.height(heroHeight),
+                        ) {
+                            CheckSummary(registry = registry, registryIcon = registryIcon(state.network.verdict), exit = exit)
                             if (state.unsafe) {
-                                ConnectionPill("Connected · not safe", WarningFg, WarningBg)
-                            } else {
-                                ConnectionPill("Connected", VerifiedFg, VerifiedBg)
+                                Spacer(Modifier.height(Spacing.m))
+                                PrimaryButton(
+                                    "Disconnect now",
+                                    onClick = { onDisconnectNow(network.reasons) },
+                                    icon = R.drawable.ic_warning,
+                                    containerColor = Danger,
+                                )
                             }
-                        },
-                        title = network.ssid,
-                        subtitle = when {
-                            state.unsafe -> "This connection is not safe."
-                            network.verdict == Verdict.UNKNOWN -> "WAVE can't verify this network."
-                            state.exitPath == ExitPathStatus.PASSED -> "All checks passed. You're safe."
-                            state.exitPath == ExitPathStatus.UNREACHABLE -> "WAVE's server can't be reached. Don't enter passwords yet."
-                            else -> "Your connection is being analyzed."
-                        },
-                        // Hero and details share the page; the hero gets a bit more so Wavey stays the focus.
-                        modifier = Modifier.weight(1.3f),
-                    ) {
-                        CheckSummary(registry = registry, registryIcon = registryIcon(state.network.verdict), exit = exit)
-                        if (state.unsafe) {
-                            Spacer(Modifier.height(Spacing.m))
-                            PrimaryButton(
-                                "Disconnect now",
-                                onClick = { onDisconnectNow(network.reasons) },
-                                icon = R.drawable.ic_warning,
-                                containerColor = Danger,
-                            )
                         }
+                        Spacer(Modifier.height(Spacing.m))
+                        DetailsCard(
+                            network = network,
+                            registry = registry,
+                            exit = exit,
+                            onOpen = { onOpenNetwork(network.bssid) },
+                            modifier = Modifier.height(detailsHeight),
+                        )
+                        Spacer(Modifier.height(Spacing.m))
+                        AdvancedDetails(network.connection, onHeaderHeight = { advancedHeaderPx = it })
                     }
-                    Spacer(Modifier.height(Spacing.m))
-                    DetailsCard(
-                        network = network,
-                        registry = registry,
-                        exit = exit,
-                        onOpen = { onOpenNetwork(network.bssid) },
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
@@ -439,7 +471,7 @@ private fun SummaryHalf(@DrawableRes icon: Int, style: StatusStyle, label: Strin
 
 /**
  * "Connection details" card with the Live pill and five live label/value rows (mockup 5).
- * Tapping it opens every reading for this connection (Network details: checks, Wi-Fi details, IP, link speed).
+ * Tapping it opens Network details (verdict, findings, and the Wi-Fi readings under Technical Details).
  */
 @Composable
 private fun DetailsCard(
@@ -477,6 +509,64 @@ private fun DetailsCard(
         DetailLine("Signal strength", "${network.signal} dBm · ${signalQuality(network.signal).label}")
         DetailLine("Registry verification", registry.label, valueColor = registry.fg)
         DetailLine("Exit-path analysis", exit.label, valueColor = exit.fg, divider = false)
+    }
+}
+
+private val ADVANCED_PADDING = 6.dp
+
+/**
+ * "Advanced Connection Details": the live connection diagnostics (IP address, gateway, DNS servers, link speed), collapsed by
+ * default. They live only here, on the screen about your current connection, not on Network details.
+ * Opening it grows this card downward (the page scrolls) and brings the new rows into view; no other card changes size.
+ * [onHeaderHeight] reports the header's height, so the page can size the cards above it for the collapsed state.
+ */
+@Composable
+private fun AdvancedDetails(details: ConnectionDetails?, onHeaderHeight: (Int) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val shape = RoundedCornerShape(24.dp)
+    val reveal = remember { BringIntoViewRequester() }
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            delay(320) // let the expand animation finish, then scroll the rows into view
+            reveal.bringIntoView()
+        }
+    }
+    WaveCard(Modifier.fillMaxWidth().bringIntoViewRequester(reveal), color = Color.White, shape = shape, padding = ADVANCED_PADDING) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .onSizeChanged { onHeaderHeight(it.height) }
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(onClickLabel = if (expanded) "Hide advanced connection details" else "Show advanced connection details", role = Role.Button) {
+                    expanded = !expanded
+                }
+                .padding(horizontal = 12.dp)
+                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Advanced Connection Details",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = Navy900,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            Icon(
+                painterResource(if (expanded) R.drawable.ic_expand_less else R.drawable.ic_expand_more),
+                contentDescription = null,
+                tint = Slate600,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                val rows = details?.let { connectionRows(it) }
+                    ?: listOf("Connection" to "Not reported by Android")
+                rows.forEachIndexed { i, (label, value) ->
+                    DetailRow(label, value, monospace = label != "Link speed" && details != null, showDivider = i != rows.lastIndex)
+                }
+            }
+        }
     }
 }
 
