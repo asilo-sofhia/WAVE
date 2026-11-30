@@ -16,7 +16,9 @@ object Routes {
 
     // Networks ⋮ menu: Network tools and the pages it opens.
     const val NETWORK_TOOLS = "networktools"
+    const val ADMIN_INTRO = "adminintro"
     const val RADAR = "radar"
+    const val SECURITY_ALERTS = "securityalerts"
     /** Manage registry's gate: become a place admin. [ARG_CERT] = an ID card just scanned, to install. */
     const val ARG_CERT = "cert"
     const val ADMIN_ACCESS = "adminaccess?$ARG_CERT={$ARG_CERT}"
@@ -47,14 +49,15 @@ object Routes {
      * Routes that show the bottom bar. Splash, permission, Disconnect-now and the Network tools sub-pages
      * (radar, admin access, survey) are full-screen.
      */
-    val withBottomBar = setOf(HOME, NEARBY, SCAN_QR, MONITOR, DETAIL, QR_RESULT, NETWORK_TOOLS)
+    val withBottomBar = setOf(HOME, NEARBY, SCAN_QR, MONITOR, DETAIL, QR_RESULT, NETWORK_TOOLS, SECURITY_ALERTS)
 }
 
 enum class Tab(val route: String, val label: String, val icon: Int) {
     HOME(Routes.HOME, "Home", R.drawable.ic_home_outline),
     NETWORKS(Routes.NEARBY, "Networks", R.drawable.ic_wifi),
-    SCAN_QR(Routes.SCAN_QR, "Scan QR", R.drawable.ic_grid),
+    SCAN_QR(Routes.SCAN_QR, "Scan QR", R.drawable.ic_qr),
     MONITOR(Routes.MONITOR, "Monitor", R.drawable.ic_monitor_heart),
+    ALERTS(Routes.SECURITY_ALERTS, "Alerts", R.drawable.ic_shield_alert),
 }
 
 fun parseReasons(raw: String?): List<WarningReason> =

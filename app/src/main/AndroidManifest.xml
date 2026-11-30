@@ -20,6 +20,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Place admins confirm Publish with fingerprint / screen lock (normal permission, no prompt). -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Wi-Fi security alerts (Android 13+ asks the user; WAVE works without it, with in-app warnings only). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application

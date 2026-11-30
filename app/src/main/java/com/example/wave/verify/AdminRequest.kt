@@ -1,6 +1,7 @@
 package com.example.wave.verify
 
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.Base64
 
 /**
@@ -27,6 +28,18 @@ object AdminRequest {
             .put("admin_key_alg", AdminCert.KEY_ALG)
             .put("admin_public_key", b64url(publicKeySpki))
         return PREFIX + b64url(body.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * The id the WAVE server files this request under (CONTRACT §4): the first 32 hex characters of SHA-256 over
+     * the admin key's SPKI DER bytes. Derived from the public key, so the phone can ask for its ID card any time.
+     * Throws IllegalArgumentException for text that isn't a request.
+     */
+    fun requestId(requestText: String): String {
+        require(requestText.startsWith(PREFIX)) { "not a WAVE admin request" }
+        val body = JSONObject(String(Base64.getUrlDecoder().decode(requestText.removePrefix(PREFIX)), Charsets.UTF_8))
+        val spki = Base64.getUrlDecoder().decode(body.getString("admin_public_key"))
+        return MessageDigest.getInstance("SHA-256").digest(spki).joinToString("") { "%02x".format(it) }.take(32)
     }
 
     private fun b64url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)

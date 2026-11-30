@@ -1,7 +1,8 @@
 """WAVE server (docs/CONTRACT.md section 4). No private keys, no CORS.
 GET /v1/registry, /v1/exit-path and /v1/health, plus place packages: place admins upload signed packages
-(checked from the root key down) and phones list and download them. Packages are kept in Supabase Postgres
-when DATABASE_URL is set, otherwise in memory.
+(checked from the root key down) and phones list and download them. Admin requests: a phone uploads its
+enrolment request, the owner lists and approves it from their laptop, and the phone picks up its ID card.
+Packages and requests are kept in Supabase Postgres when DATABASE_URL is set, otherwise in memory.
 (/v1/debug/client-ip exists only while WAVE_DEBUG_CLIENT_IP=1, for setting up a new host.)
 
 Run from backend/:  uvicorn server.main:app --host 127.0.0.1 --port 8000
@@ -22,6 +23,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from signing import wave_sign as ws
 
+from . import admin_requests as ar
 from . import places as pl
 from .asn_db import AsnDatabase
 from .client_ip import resolve
@@ -41,6 +43,16 @@ UPLOAD_STATUS = {
     pl.STALE_VERSION: 409,
     pl.UPLOADS_OFF: 503, pl.STORAGE_UNAVAILABLE: 503,
 }
+#: HTTP status for each admin-request result (CONTRACT §4).
+REQUEST_STATUS = {
+    ar.RECEIVED: 200, pl.STORED: 200,
+    ws.MALFORMED: 400,
+    ar.OWNER_ONLY: 401,
+    ws.UNKNOWN_KEY: 403, ws.BAD_SIGNATURE: 403, ws.NOT_YET_VALID: 403, ws.EXPIRED: 403, ar.WRONG_REQUEST: 403,
+    ar.NOT_FOUND: 404,
+    pl.TOO_LARGE: 413,
+    pl.UPLOADS_OFF: 503, pl.STORAGE_UNAVAILABLE: 503, ar.TOO_MANY: 503,
+}
 NO_STORE = {"Cache-Control": "no-store"}
 #: At most this many requests wait on the place database at once. They get their own threads, so a slow or
 #: unreachable database can't use up the threads /v1/health and /v1/exit-path run on. It also stays under
@@ -52,6 +64,30 @@ def _answer(result: str, **extra) -> JSONResponse:
     return JSONResponse({"result": result, **extra}, status_code=UPLOAD_STATUS.get(result, 400), headers=NO_STORE)
 
 
+def _request_answer(result: str, **extra) -> JSONResponse:
+    return JSONResponse({"result": result, **extra}, status_code=REQUEST_STATUS.get(result, 400), headers=NO_STORE)
+
+
+async def _read_body(request: Request, limit: int) -> bytes | None:
+    """The body, or None when it is over [limit] bytes (reading stops as soon as it is too big)."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def _request_store(settings: Settings) -> ar.AdminRequestStore:
+    if settings.database_url:
+        from .admin_requests_pg import PostgresAdminRequestStore
+        return PostgresAdminRequestStore(settings.database_url)
+    return ar.MemoryAdminRequestStore()
+
+
 def _place_store(settings: Settings) -> pl.PlaceStore:
     if settings.database_url:
         from .places_pg import PostgresPlaceStore  # needs psycopg, only when a database is configured
@@ -60,10 +96,12 @@ def _place_store(settings: Settings) -> pl.PlaceStore:
     return pl.MemoryPlaceStore()
 
 
-def create_app(settings: Settings | None = None, place_store: pl.PlaceStore | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, place_store: pl.PlaceStore | None = None,
+               request_store: ar.AdminRequestStore | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     registry = RegistryStore(settings.registry_file, settings.signature_file)
     store = place_store if place_store is not None else _place_store(settings)
+    requests = request_store if request_store is not None else _request_store(settings)
     root_keys = {kid: Ed25519PublicKey.from_public_bytes(raw) for kid, raw in settings.root_public_keys}
     if not root_keys:
         log.warning("WAVE_ROOT_PUBLIC_KEYS is not set: place uploads are off (%s).", pl.UPLOADS_OFF)
@@ -153,6 +191,88 @@ def create_app(settings: Settings | None = None, place_store: pl.PlaceStore | No
         if record is None:
             return JSONResponse({"result": "NOT_FOUND"}, status_code=404, headers=NO_STORE)
         return JSONResponse(record.package, headers=NO_STORE)
+
+    # ---- Admin requests (CONTRACT §4): the server only carries requests and ID cards; the owner signs offline.
+
+    async def requests_db(fn, *args):
+        """Runs a request-store call; None when the database can't be reached."""
+        try:
+            return True, await in_db_thread(fn, *args)
+        except pl.StorageUnavailable as exc:
+            log.warning("admin request storage: %s", exc)
+            return False, None
+
+    @app.post("/v1/admin-requests")
+    async def send_admin_request(request: Request) -> JSONResponse:
+        if not root_keys:
+            return _request_answer(pl.UPLOADS_OFF)
+        body = await _read_body(request, ar.MAX_REQUEST_BYTES)
+        if body is None:
+            return _request_answer(pl.TOO_LARGE)
+        result, record = ar.read_request(body, dt.datetime.now(dt.timezone.utc))
+        if record is None:
+            return _request_answer(result)
+        ok, added = await requests_db(requests.add, record)
+        if not ok:
+            return _request_answer(pl.STORAGE_UNAVAILABLE)
+        if added == ar.RECEIVED:
+            log.info("Admin request %s from %s for place %s", record.request_id, record.admin_name, record.place_id)
+        return _request_answer(added, request_id=record.request_id)
+
+    @app.get("/v1/admin-requests/{request_id}")
+    async def admin_request_status(request_id: str) -> JSONResponse:
+        ok, record = await requests_db(requests.get, request_id)
+        if not ok:
+            return _request_answer(pl.STORAGE_UNAVAILABLE)
+        if record is None:
+            return _request_answer(ar.NOT_FOUND)
+        return JSONResponse(record.for_phone(), headers=NO_STORE)
+
+    def owner(request: Request) -> bool:
+        return ar.is_owner(request.headers.get("authorization"), root_keys, dt.datetime.now(dt.timezone.utc))
+
+    @app.get("/v1/admin-requests")
+    async def pending_admin_requests(request: Request) -> JSONResponse:
+        if not root_keys:
+            return _request_answer(pl.UPLOADS_OFF)
+        if not owner(request):
+            return _request_answer(ar.OWNER_ONLY)
+        ok, pending = await requests_db(requests.pending)
+        if not ok:
+            return _request_answer(pl.STORAGE_UNAVAILABLE)
+        return JSONResponse({"requests": [r.for_owner() for r in pending]}, headers=NO_STORE)
+
+    @app.post("/v1/admin-requests/{request_id}/cert")
+    async def deliver_admin_cert(request_id: str, request: Request) -> JSONResponse:
+        # No owner sign-in needed: the ID card itself is signed by a root key and checked here.
+        if not root_keys:
+            return _request_answer(pl.UPLOADS_OFF)
+        body = await _read_body(request, ar.MAX_REQUEST_BYTES)
+        if body is None:
+            return _request_answer(pl.TOO_LARGE)
+        result, cert = ar.check_cert_for(request_id, body, root_keys, dt.datetime.now(dt.timezone.utc))
+        if cert is None:
+            return _request_answer(result)
+        ok, stored = await requests_db(requests.certify, request_id, cert)
+        if not ok:
+            return _request_answer(pl.STORAGE_UNAVAILABLE)
+        if not stored:
+            return _request_answer(ar.NOT_FOUND)
+        log.info("ID card ready for admin request %s", request_id)
+        return _request_answer(pl.STORED, request_id=request_id)
+
+    @app.post("/v1/admin-requests/{request_id}/reject")
+    async def reject_admin_request(request_id: str, request: Request) -> JSONResponse:
+        if not root_keys:
+            return _request_answer(pl.UPLOADS_OFF)
+        if not owner(request):
+            return _request_answer(ar.OWNER_ONLY)
+        ok, rejected = await requests_db(requests.reject, request_id)
+        if not ok:
+            return _request_answer(pl.STORAGE_UNAVAILABLE)
+        if not rejected:
+            return _request_answer(ar.NOT_FOUND)
+        return JSONResponse({"result": ar.REJECTED, "request_id": request_id}, headers=NO_STORE)
 
     @app.get("/v1/registry")
     def get_registry() -> dict:

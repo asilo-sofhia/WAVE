@@ -6,6 +6,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.stateDescription
 import com.example.wave.domain.RegistryClassifier
+import com.example.wave.domain.describe
+import com.example.wave.domain.QrJoinAdvice
 import com.example.wave.model.WarningReason
 import com.example.wave.ui.components.DetailRow
 import com.example.wave.ui.components.VerdictCheckList
@@ -68,6 +70,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.wave.R
+import com.example.wave.ui.screens.nearby.NearbyRow
+import com.example.wave.ui.screens.nearby.groupRows
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.fake.FakeFixtures
 import com.example.wave.di.AppContainer
@@ -246,23 +250,46 @@ private fun Loaded(
     // through (a registry match lowers the risk, it isn't a guarantee). Back is in the header.
     var confirming by rememberSaveable { mutableStateOf(false) }
     val connected = network.connection != null
+    val aps = state.accessPoints.ifEmpty { listOf(network) }
+    // Other access points with this name that look like fake copies (same rules as the security alerts).
+    val suspects = aps
+        .filter { !it.bssid.equals(network.bssid, ignoreCase = true) && it.verdict != Verdict.VERIFIED }
+        .mapNotNull { ap -> QrJoinAdvice.fakeReason(ap, network.security)?.let { ap to it } }
     PrimaryButton(
         if (connected) "Manage Connection" else "Connect to Wi-Fi",
-        onClick = { if (connected || network.verdict == Verdict.VERIFIED) onOpenWifiSettings() else confirming = true },
+        onClick = {
+            val clear = network.verdict == Verdict.VERIFIED && suspects.isEmpty()
+            if (connected || clear) onOpenWifiSettings() else confirming = true
+        },
         icon = R.drawable.ic_wifi,
     )
 
-    val aps = state.accessPoints.ifEmpty { listOf(network) }
-    AccessPointsFound(network, aps, state.connectedBssid, state.scannedBssids, onSelectAccessPoint)
+    // Same grouping as the Known networks list: this page lists only the radios of the row that was opened, and a
+    // same-name copy with another verdict (e.g. a possible evil twin) is shown once, under "Also using this name".
+    val rows = groupRows(aps)
+    val mine = rows.firstOrNull { row -> row.accessPoints.any { it.bssid.equals(network.bssid, ignoreCase = true) } }
+    AccessPointsFound(
+        current = network,
+        accessPoints = mine?.accessPoints ?: listOf(network),
+        others = rows.filter { it !== mine },
+        connectedBssid = state.connectedBssid,
+        scannedBssids = state.scannedBssids,
+        onSelect = onSelectAccessPoint,
+    )
     TechnicalDetails(network)
 
     if (confirming) {
         ConnectConfirmDialog(
             network = network,
+            suspects = suspects,
             onCancel = { confirming = false }, // Back / Avoid Connection / swipe down / tap outside: stay here
             onContinue = {
                 confirming = false
                 onOpenWifiSettings()
+            },
+            onReview = { bssid ->
+                confirming = false
+                onSelectAccessPoint(bssid) // inspect it on this page; nothing is joined
             },
         )
     }
@@ -371,33 +398,33 @@ private fun WarningReason.clause(): String = when (this) {
 @Composable
 private fun AccessPointsFound(
     current: NetworkUi,
+    /** The radios of this network (same name, verdict and security), incl. [current]. */
     accessPoints: List<NetworkUi>,
     connectedBssid: String?,
     scannedBssids: Set<String>?,
     onSelect: (String) -> Unit,
+    /** Other networks using the same name but rated differently, one entry per Known networks row. */
+    others: List<NearbyRow> = emptyList(),
 ) {
     fun isConnected(ap: NetworkUi) = connectedBssid != null && ap.bssid.equals(connectedBssid, ignoreCase = true)
     val ordered = accessPoints.sortedByDescending { isConnected(it) } // stable: keeps the repository's order otherwise
-    WaveCard(Modifier.fillMaxWidth(), padding = Spacing.m, color = Color.White) {
-        Row(Modifier.padding(horizontal = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "Access Points Found",
-                style = MaterialTheme.typography.titleMedium,
-                color = Navy900,
-                modifier = Modifier.weight(1f).semantics { heading() },
-            )
-            Text(
-                if (ordered.size == 1) "1 detected" else "${ordered.size} detected",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Slate600,
-            )
-        }
+    // Collapsed by default, like the Technical Details groups, so a long list (busy places) doesn't crowd the page.
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val otherCount = others.sumOf { it.accessPoints.size }
+    val alsoUsing = if (otherCount > 0) " · $otherCount more use this name" else ""
+    TechGroupCard(
+        R.drawable.ic_radar,
+        "Access Points Found",
+        "${ordered.size} ${if (ordered.size == 1) "radio" else "radios"} in this network$alsoUsing",
+        expanded,
+        { expanded = !expanded },
+    ) {
         if (ordered.size > 1) {
             Text(
                 "Multiple access points can share the same Wi-Fi name. This doesn't necessarily mean they're all trusted.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Slate600,
-                modifier = Modifier.padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+                modifier = Modifier.padding(vertical = Spacing.xs),
             )
         }
         Spacer(Modifier.height(Spacing.xs))
@@ -412,6 +439,49 @@ private fun AccessPointsFound(
                 onSelect = { onSelect(ap.bssid) },
             )
         }
+        if (others.isNotEmpty()) {
+            Spacer(Modifier.height(Spacing.m))
+            Text("Also using this name", style = MaterialTheme.typography.titleSmall, color = Navy900)
+            Text(
+                "WAVE rated these differently, so they're listed as a separate network.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Slate600,
+                modifier = Modifier.padding(bottom = Spacing.xs),
+            )
+            others.forEach { row -> OtherNetworkRow(row, connectedBssid, onSelect = { onSelect(row.network.bssid) }) }
+        }
+    }
+}
+
+/** One same-name network rated differently: its verdict, radios and connection, tap to inspect it here. */
+@Composable
+private fun OtherNetworkRow(row: NearbyRow, connectedBssid: String?, onSelect: () -> Unit) {
+    val n = row.network
+    val radios = row.accessPoints.joinToString(", ") { ap ->
+        ap.band.label + (ap.metrics?.channel?.takeIf { it > 0 }?.let { " · Ch $it" }.orEmpty())
+    }
+    val connected = connectedBssid != null && row.accessPoints.any { it.bssid.equals(connectedBssid, ignoreCase = true) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = MinTouch)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClickLabel = "View this network", role = Role.Button, onClick = onSelect)
+            .padding(horizontal = Spacing.s, vertical = Spacing.s)
+            .semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            if (connected) RowBadge("Connected", VerifiedFg, VerifiedBg, Modifier.padding(bottom = 3.dp))
+            Text(radios, style = MaterialTheme.typography.titleSmall, color = Navy900)
+            Text(
+                "${n.signal} dBm · ${n.security.label}",
+                style = MaterialTheme.typography.bodySmall,
+                color = Slate600,
+            )
+        }
+        Spacer(Modifier.width(Spacing.s))
+        VerdictChip(n.verdict, compact = true)
     }
 }
 
@@ -574,14 +644,22 @@ private fun TechGroupCard(
  * it clear of the edges on small phones; on short screens the card scrolls instead of being cut off.
  */
 @Composable
-private fun ConnectConfirmDialog(network: NetworkUi, onCancel: () -> Unit, onContinue: () -> Unit) {
+private fun ConnectConfirmDialog(
+    network: NetworkUi,
+    onCancel: () -> Unit,
+    onContinue: () -> Unit,
+    suspects: List<Pair<NetworkUi, QrJoinAdvice.FakeReason>> = emptyList(),
+    onReview: (String) -> Unit = {},
+) {
     Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = Spacing.xl), contentAlignment = Alignment.Center) {
             ConnectConfirmContent(
                 network,
                 onCancel,
                 onContinue,
-                Modifier
+                suspects = suspects,
+                onReview = onReview,
+                modifier = Modifier
                     .widthIn(max = 420.dp)
                     .shadow(16.dp, DialogShape, ambientColor = Color(0x33102A43), spotColor = Color(0x40102A43))
                     .background(Color.White, DialogShape)
@@ -605,19 +683,28 @@ private fun ConnectConfirmContent(
     onCancel: () -> Unit,
     onContinue: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Suspicious same-name access points nearby. Non-empty (and this one not Warning) = the caution variant. */
+    suspects: List<Pair<NetworkUi, QrJoinAdvice.FakeReason>> = emptyList(),
+    onReview: (String) -> Unit = {},
 ) {
     val warning = network.verdict == Verdict.WARNING
+    val caution = !warning && suspects.isNotEmpty()
     Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         // The art has transparent margins, so 124dp shows Wavey at about 110px of body, centered on top.
-        Wavey(waveyMoodFor(network.verdict), size = 124.dp)
+        // Caution isn't a verdict about this access point, so Wavey is worried rather than scared or confused.
+        Wavey(if (caution) WaveyMood.UNCOMFORTABLE else waveyMoodFor(network.verdict), size = 124.dp)
         Spacer(Modifier.height(Spacing.xs))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics { heading() }) {
-            if (warning) {
-                Icon(painterResource(R.drawable.ic_warning), null, tint = WarningFg, modifier = Modifier.size(24.dp))
+            if (warning || caution) {
+                Icon(painterResource(R.drawable.ic_warning), null, tint = if (warning) WarningFg else UnknownFg, modifier = Modifier.size(24.dp))
                 Spacer(Modifier.width(Spacing.s))
             }
             Text(
-                if (warning) "Potential Fake Wi-Fi Detected" else "This network isn't verified",
+                when {
+                    warning -> "Potential Fake Wi-Fi Detected"
+                    caution -> "Suspicious access point nearby"
+                    else -> "This network isn't verified"
+                },
                 style = MaterialTheme.typography.titleLarge,
                 color = if (warning) WarningFg else Navy900,
                 textAlign = TextAlign.Center,
@@ -648,10 +735,11 @@ private fun ConnectConfirmContent(
         }
         Spacer(Modifier.height(Spacing.m))
         Text(
-            if (warning) {
-                "This access point uses a familiar network name, but its details don't match WAVE's trusted records."
-            } else {
-                "WAVE can't confirm who operates this access point. It may be legitimate, but its identity hasn't been verified."
+            when {
+                warning -> "This access point uses a familiar network name, but its details don't match WAVE's trusted records."
+                caution -> "Another access point is using the name \"${network.ssid}\", and it doesn't look right. " +
+                    "Android chooses which one to join, so check it first."
+                else -> "WAVE can't confirm who operates this access point. It may be legitimate, but its identity hasn't been verified."
             },
             style = MaterialTheme.typography.bodyLarge,
             color = Slate600,
@@ -683,7 +771,32 @@ private fun ConnectConfirmContent(
             Spacer(Modifier.height(Spacing.m))
         }
 
-        // One tinted note: amber advice for Unknown, red recommendation for Warning.
+        if (caution) {
+            // Only the suspicious access points WAVE actually found, and why.
+            Column(Modifier.fillMaxWidth()) {
+                Text("What WAVE noticed", style = MaterialTheme.typography.titleSmall, color = Navy900)
+                Spacer(Modifier.height(Spacing.xs))
+                suspects.forEach { (ap, why) ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = Spacing.xs), verticalAlignment = Alignment.Top) {
+                        Icon(
+                            painterResource(R.drawable.ic_warning_outline),
+                            null,
+                            tint = UnknownFg,
+                            modifier = Modifier.padding(top = 2.dp).size(18.dp),
+                        )
+                        Spacer(Modifier.width(Spacing.s))
+                        Column(Modifier.weight(1f)) {
+                            val channel = ap.metrics?.channel?.let { " · Channel $it" }.orEmpty()
+                            Text("${ap.band.label}$channel", style = MaterialTheme.typography.bodyLarge, color = Navy900)
+                            Text("It ${why.describe(network.ssid)}.", style = MaterialTheme.typography.bodyMedium, color = Slate600)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(Spacing.m))
+        }
+
+        // One tinted note: amber advice for Unknown and Caution, red recommendation for Warning.
         Row(
             Modifier
                 .fillMaxWidth()
@@ -699,10 +812,10 @@ private fun ConnectConfirmContent(
             )
             Spacer(Modifier.width(Spacing.s))
             Text(
-                if (warning) {
-                    "Avoid connecting until you can verify this network with its administrator."
-                } else {
-                    "Avoid entering sensitive information on networks you don't trust."
+                when {
+                    warning -> "Avoid connecting until you can verify this network with its administrator."
+                    caution -> "Your phone may still join the suspicious one. While WAVE is running, it will warn you if that happens."
+                    else -> "Avoid entering sensitive information on networks you don't trust."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = Navy900,
@@ -716,6 +829,9 @@ private fun ConnectConfirmContent(
             if (warning) {
                 DialogButton("Avoid Connection", filled = true, onClick = onCancel, modifier = Modifier.weight(1f))
                 DialogButton("Continue Anyway", filled = false, onClick = onContinue, modifier = Modifier.weight(1f))
+            } else if (caution) {
+                DialogButton("Review It", filled = false, onClick = { onReview(suspects.first().first.bssid) }, modifier = Modifier.weight(1f))
+                DialogButton("Continue", filled = true, onClick = onContinue, modifier = Modifier.weight(1f))
             } else {
                 DialogButton("Back", filled = false, onClick = onCancel, modifier = Modifier.weight(0.8f))
                 DialogButton("Continue Anyway", filled = true, onClick = onContinue, modifier = Modifier.weight(1.2f))
@@ -805,6 +921,20 @@ private fun ConnectDialogPreviewOf(network: NetworkUi) = WAVETheme {
 @Preview(showBackground = true, name = "Connect popup: Unknown", widthDp = 380, heightDp = 760)
 @Composable
 private fun ConnectUnknownDialogPreview() = ConnectDialogPreviewOf(FakeFixtures.library)
+
+@Preview(showBackground = true, name = "Connect popup: Caution (suspicious copy nearby)", widthDp = 380, heightDp = 900)
+@Composable
+private fun ConnectCautionDialogPreview() = WAVETheme {
+    Box(Modifier.background(Color(0x99000000)).padding(20.dp), contentAlignment = Alignment.Center) {
+        ConnectConfirmContent(
+            FakeFixtures.campus,
+            {},
+            {},
+            suspects = listOf(FakeFixtures.twin to QrJoinAdvice.FakeReason.REGISTRY),
+            modifier = Modifier.background(Color.White, DialogShape).padding(Spacing.l),
+        )
+    }
+}
 
 @Preview(showBackground = true, name = "Connect popup: Warning", widthDp = 380, heightDp = 900)
 @Composable

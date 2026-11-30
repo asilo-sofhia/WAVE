@@ -1,6 +1,7 @@
 package com.example.wave
 
 import android.graphics.Color
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -27,6 +28,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         container.androidPermissionGate?.attach(launchPermissions)
+        // Opened from a security-alert notification: go to the screen it points at.
+        if (savedInstanceState == null) container.alertNavigation.handle(intent)
         setContent {
             WAVETheme {
                 WaveApp(container)
@@ -34,10 +37,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        container.alertNavigation.handle(intent) // a notification tapped while WAVE was already open
+    }
+
     override fun onResume() {
         super.onResume()
-        // The user may have changed the permission in system settings while we were away.
+        // The user may have changed the permissions in system settings while we were away.
         container.androidPermissionGate?.refresh()
+        container.notificationAccess.refresh()
     }
 
     override fun onDestroy() {
