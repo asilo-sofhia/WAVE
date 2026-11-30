@@ -55,6 +55,7 @@ import com.example.wave.ui.components.SecondaryButton
 import com.example.wave.ui.components.WaveBackground
 import com.example.wave.ui.components.WaveTopBar
 import com.example.wave.ui.screens.waveViewModel
+import com.example.wave.ui.theme.Slate600
 import com.example.wave.ui.theme.Spacing
 import com.example.wave.ui.theme.VerifiedFg
 import com.example.wave.ui.theme.WAVETheme
@@ -191,19 +192,23 @@ fun SurveyRoute(
     initialTab: AdminTab = AdminTab.APPROVED,
     onNeedAdmin: () -> Unit = {},
 ) {
-    val admin by container.adminEnrollment.status.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { container.adminEnrollment.refresh() } // an ID card can expire while the app is open
-    if (!canOpenManageRegistry(admin)) {
-        // Every way in (the gate, Admin Scan's "View details") needs a valid ID card in release builds.
+    val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { container.savedPlaces.refresh() } // an ID card can expire while the app is open
+    val admin = saved.activeStatus()
+    val session = saved.activeId?.let { container.savedPlaces.session(it) }
+    val list = session?.draft
+    if (!canOpenManageRegistry(admin) || list == null) {
+        // Every way in (the gate, Admin Scan's "View details") needs a valid ID card.
         LaunchedEffect(Unit) { onNeedAdmin() }
         return
     }
-    val vm = waveViewModel {
+    // One ViewModel per place list, so its list and publisher can't change under it after a switch.
+    val vm = waveViewModel(key = "survey-${System.identityHashCode(list)}") {
         SurveyViewModel(
-            container.registryDraft,
+            list,
             { container.registryRepository.state.value.registryOrNull },
             container.exitPathFetcher,
-            container.placePublisher,
+            session?.let { container.placePublisher(it) },
         )
     }
     val draft by vm.draft.collectAsStateWithLifecycle()
@@ -226,7 +231,8 @@ fun SurveyRoute(
         onPublish = { saveAs.launch("registry.json") },
         onClear = { vm.clear() },
         initialTab = initialTab,
-        adminLabel = admin.adminLabel(),
+        adminLabel = placeHeader(admin),
+        adminReady = admin.adminLabel() != null,
         publishTo = placeName,
         onPublishToServer = {
             if (placeName != null) vm.publishToServer(placeName) { context.confirmWithScreenLock("Publish Wi-Fi list", placeName) }
@@ -246,8 +252,9 @@ fun ManageRegistryScreen(
     onDetectProvider: () -> Unit,
     onPublish: () -> Unit,
     onClear: () -> Unit,
-    /** "Admin · <place>" when this phone holds a valid ID card. */
+    /** Names the logged-in place; green only when [adminReady] (a valid ID card). */
     adminLabel: String? = null,
+    adminReady: Boolean = true,
     /** The place to publish to (valid ID card), or null: Publish then saves a file. */
     publishTo: String? = null,
     onPublishToServer: () -> Unit = {},
@@ -268,7 +275,7 @@ fun ManageRegistryScreen(
             Text(
                 adminLabel,
                 style = MaterialTheme.typography.labelLarge,
-                color = VerifiedFg,
+                color = if (adminReady) VerifiedFg else Slate600,
                 modifier = Modifier.padding(horizontal = Spacing.gutter).padding(bottom = Spacing.s),
             )
         }
@@ -391,6 +398,17 @@ private fun ManagePublishedPreview() = PreviewOf(
     actions = AdminActionsUi(message = "Published version 2 to WAVE Test. Phones get it on their next update."),
     publishTo = "WAVE Test",
 )
+
+@Preview(showSystemUi = true, name = "Waiting for ID card")
+@Composable
+private fun ManageWaitingPreview() = WAVETheme {
+    WaveBackground {
+        ManageRegistryScreen(
+            previewDraft, AdminActionsUi(), {}, {}, {}, {}, {}, {},
+            adminLabel = "universe2 · Waiting for ID card", adminReady = false,
+        )
+    }
+}
 
 @Preview(showSystemUi = true, name = "Loading")
 @Composable

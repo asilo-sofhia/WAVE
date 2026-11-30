@@ -27,9 +27,9 @@ sealed interface CardDelivery {
  * The automatic way to get an ID card (CONTRACT §4 "Admin requests"): the request goes to the WAVE server, the owner
  * approves it on their laptop, and the phone picks up the ID card. Nothing secret travels: the request holds only the
  * public key, and the ID card only works with this phone's private key, which never leaves the Keystore. The ID card
- * is checked by [AdminEnrollment.install] (root signature, dates, this phone's key) before it is used.
+ * is checked by [install] (root signature, dates, this phone's key and place) before it is used.
  */
-class AdminCardDelivery(private val enrollment: AdminEnrollment, private val server: PlaceServer) {
+class AdminCardDelivery(private val server: PlaceServer, private val install: (certText: String) -> InstallResult) {
 
     /** Uploads the request. Already received before counts as sent. */
     suspend fun send(requestText: String): CardDelivery = try {
@@ -49,7 +49,7 @@ class AdminCardDelivery(private val enrollment: AdminEnrollment, private val ser
             AdminRequestState.NotSent -> CardDelivery.NotSent
             AdminRequestState.Pending -> CardDelivery.Waiting
             AdminRequestState.Rejected -> CardDelivery.Declined
-            is AdminRequestState.Certified -> CardDelivery.Arrived(enrollment.install(state.cert))
+            is AdminRequestState.Certified -> CardDelivery.Arrived(install(state.cert))
         }
     } catch (_: IOException) {
         CardDelivery.Unreachable(OFFLINE)

@@ -1,7 +1,7 @@
 package com.example.wave.ui.navigation
 
+import com.example.wave.ui.screens.tools.activeStatus
 import com.example.wave.ui.screens.tools.adminToolsUnlocked
-import com.example.wave.data.admin.AdminStatus
 import com.example.wave.ui.screens.tools.AdminIntroScreen
 
 import androidx.compose.runtime.LaunchedEffect
@@ -87,10 +87,11 @@ fun WaveNavHost(
         composable(Routes.NETWORK_TOOLS) {
             // Admin tools: only for approved place admins. Anyone else first sees what admin access is for (or,
             // with a request already made, goes straight back to the registration).
-            val admin by container.adminEnrollment.status.collectAsStateWithLifecycle()
+            val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+            val admin = saved.activeStatus()
             if (!adminToolsUnlocked(admin)) {
                 LaunchedEffect(Unit) {
-                    val next = if (admin == AdminStatus.NotStarted) Routes.ADMIN_INTRO else Routes.adminAccess()
+                    val next = if (saved.places.isEmpty()) Routes.ADMIN_INTRO else Routes.adminAccess()
                     nav.navigate(next) { popUpTo(Routes.NETWORK_TOOLS) { inclusive = true } }
                 }
                 return@composable
@@ -100,6 +101,8 @@ fun WaveNavHost(
                 onBack = { nav.popBackStack() },
                 onOpenRadar = { nav.navigate(Routes.RADAR) },
                 onManageRegistry = { nav.navigate(Routes.survey()) },
+                // The places page replaces the tools, so no screen of the previous place stays underneath.
+                onSwitchPlace = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.NETWORK_TOOLS) { inclusive = true } } },
             )
         }
         composable(Routes.ADMIN_INTRO) {
@@ -113,7 +116,8 @@ fun WaveNavHost(
             SecurityAlertsRoute(container = container, onOpenNetwork = { nav.navigate(Routes.detail(it)) })
         }
         composable(Routes.RADAR) {
-            val admin by container.adminEnrollment.status.collectAsStateWithLifecycle()
+            val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+            val admin = saved.activeStatus()
             if (!adminToolsUnlocked(admin)) {
                 LaunchedEffect(Unit) { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.RADAR) { inclusive = true } } }
                 return@composable

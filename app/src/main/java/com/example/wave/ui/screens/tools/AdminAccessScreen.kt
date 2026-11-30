@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,6 +79,8 @@ import androidx.compose.ui.text.style.TextAlign
 import com.example.wave.data.admin.AdminStatus
 import com.example.wave.data.admin.InstallResult
 import com.example.wave.data.admin.NoScreenLock
+import com.example.wave.data.admin.SavedPlace
+import com.example.wave.data.admin.SavedPlacesState
 import com.example.wave.di.AppContainer
 import com.example.wave.ui.components.PrimaryButton
 import com.example.wave.ui.components.SecondaryButton
@@ -118,6 +121,7 @@ fun installMessage(result: InstallResult): AdminMessage = when (result) {
     InstallResult.EXPIRED -> AdminMessage("This ID card has expired.", true)
     InstallResult.NOT_YET_VALID -> AdminMessage("This ID card isn't valid yet. Check the phone's date.", true)
     InstallResult.MALFORMED -> AdminMessage("This isn't a WAVE ID card.", true)
+    InstallResult.WRONG_PLACE -> AdminMessage("This ID card is for a different place. Add that place first.", true)
     InstallResult.NO_KEY -> AdminMessage("Create a request first.", true)
 }
 
@@ -152,9 +156,9 @@ fun AdminStatus.adminLabel(): String? =
     (this as? AdminStatus.Enrolled)?.takeIf { it.validity == CertResult.VALID }?.let { "Admin · ${it.cert.placeName}" }
 
 /**
- * The "Manage registry" gate: this phone becomes a place admin (CONTRACT §6). It makes its own key, shares the
- * request, and installs the owner's ID card ([certText], when one was just scanned). Only a valid ID card opens
- * Manage registry.
+ * The admin gate: this phone's saved places (CONTRACT §6). Each place gets its own key, sends its request, and
+ * takes the owner's ID card ([certText], when one was just scanned). Tapping a place logs in to it. Only a place
+ * with a valid ID card opens the admin tools.
  */
 @Composable
 fun AdminAccessRoute(
@@ -164,28 +168,37 @@ fun AdminAccessRoute(
     onContinue: () -> Unit,
     onScanCard: () -> Unit,
 ) {
-    val enrolment = container.adminEnrollment
-    val status by enrolment.status.collectAsStateWithLifecycle()
+    val places = container.savedPlaces
+    val saved by places.state.collectAsStateWithLifecycle()
+    val status = saved.activeStatus()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf<AdminMessage?>(null) }
     var working by remember { mutableStateOf(false) }
+    var adding by rememberSaveable { mutableStateOf(false) }
+    // A scanned card installs once: rotating or coming back must not install it again and switch the login.
+    var cardHandled by rememberSaveable(certText) { mutableStateOf(false) }
     val delivery = container.adminCardDelivery
-    var deliveryState by remember { mutableStateOf<CardDelivery>(CardDelivery.Checking) }
+    // Kept per request, so a switch never shows another place's delivery state.
+    val deliveryStates = remember { mutableStateMapOf<String, CardDelivery>() }
     var checkNonce by remember { mutableStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
-    LaunchedEffect(Unit) { enrolment.refresh() }
+    fun act(action: () -> AdminMessage?) {
+        scope.launch { message = withContext(Dispatchers.IO) { adminAction(action) } }
+    }
 
-    // While a request waits and this page is on screen: ask the server now and every [CHECK_EVERY_MS]. An ID card
-    // that arrives is checked and installed by AdminEnrollment (the page then shows the admin).
+    LaunchedEffect(Unit) { places.refresh() }
+
+    // While the logged-in place's request waits and this page is on screen: ask the server now and every
+    // [CHECK_EVERY_MS]. An ID card that arrives is checked and installed (the page then shows the admin).
     val waitingRequest = (status as? AdminStatus.Requested)?.request
     LaunchedEffect(waitingRequest, checkNonce) {
         if (waitingRequest == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val now = delivery.check(waitingRequest)
-                deliveryState = now
+                deliveryStates[waitingRequest] = now
                 if (now is CardDelivery.Arrived) {
                     message = installMessage(now.result)
                     break
@@ -196,15 +209,18 @@ fun AdminAccessRoute(
         }
     }
     val sendRequest: (String) -> Unit = { text ->
-        deliveryState = CardDelivery.Checking
+        deliveryStates[text] = CardDelivery.Checking
         scope.launch {
-            deliveryState = delivery.send(text)
-            if (deliveryState == CardDelivery.Waiting) checkNonce++ // start checking for the ID card
+            val result = delivery.send(text)
+            deliveryStates[text] = result
+            if (result == CardDelivery.Waiting) checkNonce++ // start checking for the ID card
         }
     }
     LaunchedEffect(certText) {
-        if (!certText.isNullOrBlank()) {
-            message = withContext(Dispatchers.IO) { adminAction { installMessage(enrolment.install(certText)) } }
+        if (!certText.isNullOrBlank() && !cardHandled) {
+            cardHandled = true
+            adding = false
+            message = withContext(Dispatchers.IO) { adminAction { installMessage(places.install(certText)) } }
         }
     }
 
@@ -217,10 +233,14 @@ fun AdminAccessRoute(
             working = true
             message = null
             scope.launch {
-                message = withContext(Dispatchers.IO) { adminAction { enrolment.request(name, place); null } }
+                var created: String? = null
+                message = withContext(Dispatchers.IO) { adminAction { created = places.add(name, place); null } }
                 working = false
                 // Sent to the WAVE owner right away; sharing it by hand stays available on the next page.
-                (enrolment.status.value as? AdminStatus.Requested)?.let { sendRequest(it.request) }
+                created?.let {
+                    adding = false
+                    sendRequest(it)
+                }
             }
         },
         onShare = { text ->
@@ -237,16 +257,21 @@ fun AdminAccessRoute(
             if (pasted.isNullOrBlank()) {
                 message = AdminMessage("Copy the ID card text first.", true)
             } else {
-                scope.launch { message = withContext(Dispatchers.IO) { adminAction { installMessage(enrolment.install(pasted)) } } }
+                act { installMessage(places.install(pasted)) }
             }
         },
-        delivery = deliveryState,
+        delivery = waitingRequest?.let { deliveryStates[it] } ?: CardDelivery.Checking,
         onSend = sendRequest,
         onCheckNow = { checkNonce++ },
-        onStartOver = {
-            scope.launch { message = withContext(Dispatchers.IO) { adminAction { enrolment.remove(); null } } }
-        },
+        onStartOver = { saved.activeId?.let { id -> act { places.remove(id); null } } },
         onContinue = onContinue,
+        places = placeRows(saved),
+        adding = adding,
+        // Read only on a switch: asking while a key is being made would block the screen.
+        request = remember(saved.activeId) { saved.activeId?.let { places.session(it)?.enrollment?.requestText() } },
+        onSelect = { id -> act { places.select(id); null } },
+        onStartAdding = { message = null; adding = true },
+        onCancelAdding = { message = null; adding = false },
     )
 }
 
@@ -274,8 +299,18 @@ fun AdminAccessScreen(
     delivery: CardDelivery = CardDelivery.Checking,
     onSend: (String) -> Unit = {},
     onCheckNow: () -> Unit = {},
+    /** The places saved on this phone; empty on a phone that has none yet. */
+    places: List<PlaceRow> = emptyList(),
+    adding: Boolean = false,
+    /** The logged-in place's request text, kept after its card is installed (for renewals). */
+    request: String? = null,
+    onSelect: (placeId: String) -> Unit = {},
+    onStartAdding: () -> Unit = {},
+    onCancelAdding: () -> Unit = {},
 ) {
     var confirmStartOver by remember { mutableStateOf(false) }
+    val showForm = adding || (places.isEmpty() && status == AdminStatus.NotStarted)
+    val shown = if (showForm) AdminStatus.NotStarted else status
     // The page keeps its full size (measured without the keyboard). When the keyboard opens, only the visible area
     // shrinks (imePadding; WAVE draws edge-to-edge, so Android doesn't do this for us) and the page scrolls: the
     // focused field is scrolled into view and the card never gets smaller.
@@ -284,7 +319,7 @@ fun AdminAccessScreen(
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
     Column(Modifier.fillMaxWidth().height(pageHeight)) {
         val topTitle = when {
-            status !is AdminStatus.Requested -> null
+            shown !is AdminStatus.Requested -> null
             delivery == CardDelivery.Declined -> "Request declined"
             delivery == CardDelivery.Waiting -> "Waiting for approval"
             else -> "Send your request"
@@ -293,17 +328,28 @@ fun AdminAccessScreen(
         AdminPanel {
             val footer: @Composable ColumnScope.() -> Unit = {
                 if (message != null) MessageLine(message)
-                if (status != AdminStatus.NotStarted) {
-                    val label = when {
-                        status is AdminStatus.Requested -> "Cancel request"
-                        status is AdminStatus.Enrolled && status.validity == CertResult.VALID -> "Remove admin from this phone"
-                        else -> "Remove this ID card"
-                    }
+                if (adding) SecondaryButton("Cancel", onClick = onCancelAdding)
+                if (shown != AdminStatus.NotStarted) {
+                    val label = if (shown is AdminStatus.Requested) "Cancel request" else "Remove this place"
                     DangerButton(label, onClick = { confirmStartOver = true })
                 }
             }
-            when (status) {
-                AdminStatus.NotStarted -> NotStartedContent(working, onCreateRequest, footer)
+            if (!showForm && places.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                    PlaceList(places, onSelect)
+                    SecondaryButton("Add a place", onClick = onStartAdding)
+                }
+            }
+            when (shown) {
+                AdminStatus.NotStarted ->
+                    if (showForm) {
+                        NotStartedContent(places.isEmpty(), working, onCreateRequest, footer)
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                            Body("Tap a place to log in.")
+                            footer()
+                        }
+                    }
                 is AdminStatus.Requested -> {
                     // Wavey takes what's left, up to 128dp (never under 72dp), so the page fits without scrolling.
                     val panelHeight = LocalAdminPanelHeight.current
@@ -318,12 +364,14 @@ fun AdminAccessScreen(
                         },
                         verticalArrangement = Arrangement.spacedBy(Spacing.m),
                     ) {
-                        RequestedContent(status, delivery, onSend, onCheckNow, onShare, onCopy, onScanCard, onPasteCard, waveySize)
+                        RequestedContent(shown, delivery, onSend, onCheckNow, onShare, onCopy, onScanCard, onPasteCard, waveySize)
                         footer()
                     }
                 }
                 is AdminStatus.Enrolled -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) { EnrolledContent(status, onContinue) }
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                        EnrolledContent(shown, onContinue, request, onShare, onScanCard, onPasteCard)
+                    }
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Spacing.xs), content = footer)
                 }
             }
@@ -333,15 +381,16 @@ fun AdminAccessScreen(
     }
     if (confirmStartOver) {
         val requested = status is AdminStatus.Requested
+        val placeId = places.firstOrNull { it.loggedIn }?.placeId ?: "this place"
         AlertDialog(
             onDismissRequest = { confirmStartOver = false },
-            title = { Text(if (requested) "Cancel your request?" else "Remove admin from this phone?") },
+            title = { Text(if (requested) "Cancel your request?" else "Remove $placeId from this phone?") },
             text = {
                 Text(
                     if (requested) {
-                        "This deletes your request and the key this phone made for it. An ID card made for it won't work, so you'll need to send a new request."
+                        "This deletes your request, the key this phone made for it and its list. An ID card made for it won't work, so you'll need to send a new request."
                     } else {
-                        "This deletes this phone's admin key and ID card. You'll need a new ID card from the WAVE owner."
+                        "This deletes its key, ID card and access point list from this phone. Its published list stays on the server."
                     },
                 )
             },
@@ -366,6 +415,7 @@ private fun Body(text: String) = Text(text, style = MaterialTheme.typography.bod
 
 @Composable
 private fun ColumnScope.NotStartedContent(
+    first: Boolean,
     working: Boolean,
     onCreateRequest: (String, String) -> Unit,
     footer: @Composable ColumnScope.() -> Unit,
@@ -378,7 +428,7 @@ private fun ColumnScope.NotStartedContent(
         Wavey(WaveyMood.NORMAL, size = 150.dp)
         Spacer(Modifier.height(Spacing.xs))
         Text(
-            "Become a place admin",
+            if (first) "Become a place admin" else "Add a place",
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
             color = Navy900,
             textAlign = TextAlign.Center,
@@ -660,7 +710,14 @@ private fun StepCard(number: Int, title: String, body: String, content: @Composa
 }
 
 @Composable
-private fun EnrolledContent(status: AdminStatus.Enrolled, onContinue: () -> Unit) {
+private fun EnrolledContent(
+    status: AdminStatus.Enrolled,
+    onContinue: () -> Unit,
+    request: String?,
+    onShare: (String) -> Unit,
+    onScanCard: () -> Unit,
+    onPasteCard: () -> Unit,
+) {
     val cert = status.cert
     val valid = status.validity == CertResult.VALID
     StatusBadge(
@@ -677,7 +734,15 @@ private fun EnrolledContent(status: AdminStatus.Enrolled, onContinue: () -> Unit
             else -> "${cert.placeName} (${cert.placeId}). ID card valid until ${DATE.format(cert.expiresAt)}."
         },
     )
-    if (valid) PrimaryButton("Open admin tools", onClick = onContinue)
+    if (valid) {
+        PrimaryButton("Open admin tools", onClick = onContinue)
+        if (request != null) WaveTextButton("Share request again (to renew)", onClick = { onShare(request) })
+    } else {
+        // The same request gets this place a new card, without a new key.
+        if (request != null) PrimaryButton("Share request", onClick = { onShare(request) })
+        SecondaryButton("Scan ID card", onClick = onScanCard)
+        SecondaryButton("Paste ID card text", onClick = onPasteCard)
+    }
 }
 
 @Composable
@@ -728,6 +793,19 @@ private val previewRequest = AdminStatus.Requested("Ana Cruz", "batstateu", "WAV
 private fun Preview(status: AdminStatus, message: AdminMessage? = null) = WAVETheme {
     WaveBackground {
         AdminAccessScreen(status, message, {}, { _, _ -> }, {}, {}, {}, {}, {}, {})
+    }
+}
+
+@Preview(showSystemUi = true, name = "Your places", heightDp = 1200)
+@Composable
+private fun PlacesPreview() = WAVETheme {
+    val ready = AdminStatus.Enrolled(previewCert, CertResult.VALID)
+    val places = listOf(SavedPlace("batstateu", ready), SavedPlace("universe2", previewRequest.copy(placeId = "universe2")))
+    WaveBackground {
+        AdminAccessScreen(
+            ready, null, {}, { _, _ -> }, {}, {}, {}, {}, {}, {},
+            places = placeRows(SavedPlacesState(places, "batstateu")),
+        )
     }
 }
 

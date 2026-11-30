@@ -91,18 +91,20 @@ fun AdminToolsRoute(
     onBack: () -> Unit,
     onOpenRadar: () -> Unit,
     onManageRegistry: () -> Unit,
+    onSwitchPlace: () -> Unit,
 ) {
-    val status by container.adminEnrollment.status.collectAsStateWithLifecycle()
-    val draft by container.registryDraft.draft.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) {
+    val scope = rememberCoroutineScope() // before any return, so it survives a removal
+    val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+    val session = saved.activeId?.let { container.savedPlaces.session(it) } ?: return
+    val draft by session.draft.draft.collectAsStateWithLifecycle()
+    LaunchedEffect(session) {
         // Load the saved draft for the counts (Manage registry loads the same one; nothing is changed here).
-        if (container.registryDraft.draft.value == null) {
-            runCatching { container.registryDraft.load(container.registryRepository.state.value.registryOrNull) }
+        if (session.draft.draft.value == null) {
+            runCatching { session.draft.load(container.registryRepository.state.value.registryOrNull) }
         }
     }
     // The nav graph only opens this page with a valid ID card; if it's removed or expires meanwhile, show nothing.
-    val enrolled = (status as? AdminStatus.Enrolled)?.takeIf { it.validity == CertResult.VALID } ?: return
+    val enrolled = (saved.activeStatus() as? AdminStatus.Enrolled)?.takeIf { it.validity == CertResult.VALID } ?: return
     val header = AdminHeader(enrolled.cert.adminName, enrolled.cert.placeName, enrolled.cert.expiresAt)
     AdminToolsScreen(
         header = header,
@@ -110,9 +112,10 @@ fun AdminToolsRoute(
         onBack = onBack,
         onOpenRadar = onOpenRadar,
         onManageRegistry = onManageRegistry,
+        onSwitchPlace = onSwitchPlace,
         onRemoveAdmin = {
             scope.launch {
-                withContext(Dispatchers.IO) { adminAction { container.adminEnrollment.remove(); null } }
+                withContext(Dispatchers.IO) { adminAction { container.savedPlaces.remove(session.placeId); null } }
                 onBack()
             }
         },
@@ -130,6 +133,7 @@ fun AdminToolsScreen(
     onManageRegistry: () -> Unit,
     onRemoveAdmin: () -> Unit,
     modifier: Modifier = Modifier,
+    onSwitchPlace: () -> Unit = {},
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
     Column(modifier.fillMaxSize()) {
@@ -177,20 +181,18 @@ fun AdminToolsScreen(
                         )
                     }
                 }
-                WaveTextButton(
-                    "Remove admin from this phone",
-                    onClick = { confirmRemove = true },
-                    color = Danger,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                )
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    WaveTextButton("Switch or add a place", onClick = onSwitchPlace)
+                    WaveTextButton("Remove this place", onClick = { confirmRemove = true }, color = Danger)
+                }
             }
         }
     }
     if (confirmRemove) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
-            title = { Text("Remove admin from this phone?") },
-            text = { Text("This deletes this phone's admin key and ID card. You'll need a new ID card from the WAVE owner.") },
+            title = { Text("Remove ${header.placeName} from this phone?") },
+            text = { Text("This deletes its key, ID card and access point list from this phone. Its published list stays on the server.") },
             confirmButton = {
                 WaveTextButton("Remove", onClick = { confirmRemove = false; onRemoveAdmin() }, color = Danger)
             },

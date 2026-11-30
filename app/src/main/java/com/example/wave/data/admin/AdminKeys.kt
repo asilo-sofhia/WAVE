@@ -32,6 +32,9 @@ interface AdminSigner {
     fun sign(data: ByteArray): ByteArray
 }
 
+/** One place's key: makes, shows, deletes and signs. */
+interface AdminKey : AdminKeys, AdminSigner
+
 /** The key needs a fresh fingerprint / screen-lock unlock (the last one is older than 30 s). */
 class KeyNeedsUnlock : Exception("Unlock again")
 
@@ -45,11 +48,11 @@ class NoScreenLock : Exception("Set a screen lock first")
  * The key lives in Android Keystore (the phone's secure hardware; StrongBox when the phone has it). Using it
  * to sign (phase 4) needs the owner's fingerprint, face or screen lock within the last [AUTH_SECONDS] seconds.
  */
-class KeystoreAdminKeys(private val context: Context) : AdminKeys, AdminSigner {
+class KeystoreAdminKeys(private val context: Context, private val alias: String) : AdminKey {
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
 
-    override fun publicKey(): ByteArray? = keyStore().getCertificate(ALIAS)?.publicKey?.encoded
+    override fun publicKey(): ByteArray? = keyStore().getCertificate(alias)?.publicKey?.encoded
 
     override fun create(): ByteArray {
         publicKey()?.let { return it }
@@ -65,7 +68,7 @@ class KeystoreAdminKeys(private val context: Context) : AdminKeys, AdminSigner {
     }
 
     private fun generate(strongBox: Boolean) {
-        val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
+        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256)
             .setUserAuthenticationRequired(true)
@@ -87,7 +90,7 @@ class KeystoreAdminKeys(private val context: Context) : AdminKeys, AdminSigner {
 
     override fun sign(data: ByteArray): ByteArray {
         val key = try {
-            keyStore().getKey(ALIAS, null) as? PrivateKey
+            keyStore().getKey(alias, null) as? PrivateKey
         } catch (_: UnrecoverableKeyException) {
             null // Android 12+ reports an invalidated key (screen lock changed) this way
         } ?: throw KeyGone()
@@ -104,12 +107,11 @@ class KeystoreAdminKeys(private val context: Context) : AdminKeys, AdminSigner {
     }
 
     override fun delete() {
-        keyStore().deleteEntry(ALIAS)
+        keyStore().deleteEntry(alias)
     }
 
     private companion object {
         const val PROVIDER = "AndroidKeyStore"
-        const val ALIAS = "wave_admin_p256"
         const val AUTH_SECONDS = 30
     }
 }

@@ -25,7 +25,7 @@ sealed interface AdminStatus {
     data class Enrolled(val cert: AdminCertificate, val validity: CertResult) : AdminStatus
 }
 
-enum class InstallResult { INSTALLED, MALFORMED, UNKNOWN_KEY, BAD_SIGNATURE, NOT_YET_VALID, EXPIRED, NOT_THIS_PHONE, NO_KEY }
+enum class InstallResult { INSTALLED, MALFORMED, UNKNOWN_KEY, BAD_SIGNATURE, NOT_YET_VALID, EXPIRED, NOT_THIS_PHONE, WRONG_PLACE, NO_KEY }
 
 /**
  * The admin enrolment saved on this phone (CONTRACT §6): the request it shared and the ID card it got back.
@@ -69,6 +69,24 @@ class AdminEnrollment(
             CertResult.BAD_SIGNATURE -> InstallResult.BAD_SIGNATURE
             CertResult.NOT_YET_VALID -> InstallResult.NOT_YET_VALID
             CertResult.EXPIRED -> InstallResult.EXPIRED
+        }
+    }
+
+    /** The saved request text, also after the card is installed (the owner needs it to renew the card). */
+    fun requestText(): String? = synchronized(lock) { saved?.request }
+
+    /**
+     * When the installed card names another place than the saved request (a card made for this key by hand),
+     * the saved name, place and request follow the card. The card stays.
+     */
+    fun alignWithCard() {
+        synchronized(lock) {
+            val current = saved ?: return
+            val cert = current.cert?.let { AdminCert.verify(it, rootKeys, clock()).second } ?: return
+            if (cert.placeId == current.placeId) return
+            val key = keys.publicKey() ?: return
+            val request = AdminRequest.make(cert.adminName, cert.placeId, key)
+            update(current.copy(adminName = cert.adminName, placeId = cert.placeId, request = request))
         }
     }
 
