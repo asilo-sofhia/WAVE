@@ -181,6 +181,17 @@ python signing/wave_sign.py verify-cert @out/cert-ana.txt --pub keys/wave-root-2
 ```
 The admin scans `out/cert-ana.png` in WAVE. The tool refuses a request that asks for a different place.
 
+**Approving through the server (no copying or scanning):** the admin's phone sends its request to the server by
+itself. On the laptop that holds the root key:
+```bash
+python signing/wave_sign.py pending-requests --server https://<wave-server> --key keys/wave-root-2026.private.pem
+python signing/wave_sign.py approve-request --server https://<wave-server> --key keys/wave-root-2026.private.pem \
+  --request-id <id from the list> --place-name "Batangas State University" --days 365
+python signing/wave_sign.py reject-request --server https://<wave-server> --key keys/wave-root-2026.private.pem --request-id <id>
+```
+The root key only signs a short sign-in and the ID card on the laptop; it is never sent. The phone installs the ID
+card the next time its admin page is open (it checks every 15 s while open).
+
 **3. Rehearse on the laptop**, before the phone parts exist. Two test helpers stand in for the phone:
 ```bash
 python signing/wave_sign.py admin-request --name "Ana Cruz" --place batstateu          # makes keys/admin-batstateu-1.private.pem, prints WAVEREQ:1:...

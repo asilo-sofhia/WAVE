@@ -195,6 +195,39 @@ Place admins upload their signed package; phones list the places and download ea
 
 **`GET /v1/places/{place_id}/registry`**: the stored package exactly as uploaded (§7), or 404 `{"result": "NOT_FOUND"}`. `STORAGE_UNAVAILABLE` (503) when the database can't be reached.
 
+### Admin requests (§6)
+The server carries enrolment requests and ID cards between an admin's phone and the owner's laptop, so nobody
+copies, sends or scans them by hand. It never signs anything: the owner still certifies offline with the root key.
+Nothing secret travels: a request holds only the admin's public key, and an ID card only works with the private key
+that never leaves the phone. Phones check every ID card themselves (§6) before installing it. All answers carry
+`Cache-Control: no-store`. Without root keys set, the endpoints answer `UPLOADS_OFF` (503).
+
+**`request_id`** = the first 32 hex characters of SHA-256 over the admin key's SPKI DER bytes (the decoded
+`admin_public_key`). The phone derives it from its own request, so it keeps nothing from the upload.
+
+**`POST /v1/admin-requests`**: body `{"request": "WAVEREQ:1:..."}`, at most **4 KiB**. Answer
+`{"result": "RECEIVED", "request_id": "..."}` (200). Sending the same key again keeps the stored request as it is.
+`MALFORMED` (400), `TOO_LARGE` (413), `TOO_MANY` (503: 500 requests already wait), `STORAGE_UNAVAILABLE` (503).
+
+**`GET /v1/admin-requests/{request_id}`** (the phone): `{"status": "PENDING"}`, `{"status": "REJECTED"}` or
+`{"status": "CERTIFIED", "cert": "WAVECERT:1:..."}`; 404 `{"result": "NOT_FOUND"}` when never received.
+
+**`GET /v1/admin-requests`** (the owner): waiting requests, oldest first:
+`{"requests": [{"request_id", "admin_name", "place_id", "status", "received_at", "request"}]}`.
+Needs the owner sign-in header, else `OWNER_ONLY` (401):
+`Authorization: WAVE-Owner <root_key_id>.<unix_seconds>.<signature_b64url>`, where the signature is the root key's
+Ed25519 signature over `"WAVE-OWNER-v1\n"` + `"<root_key_id>.<unix_seconds>"`, and the time is within 5 minutes
+of the server's clock.
+
+**`POST /v1/admin-requests/{request_id}/cert`** (the owner): body `{"cert": "WAVECERT:1:..."}`. No sign-in: the ID
+card must be `VALID` now against the root keys (§6) and made for this request's key, else its §6 result or
+`WRONG_REQUEST` (403). `{"result": "STORED"}` (200); `NOT_FOUND` (404) when the request was never received.
+
+**`POST /v1/admin-requests/{request_id}/reject`** (the owner, sign-in needed): `{"result": "REJECTED"}`; a request
+that is already certified can't be declined (`NOT_FOUND`).
+
+The owner uses `wave_sign.py pending-requests`, `approve-request` and `reject-request` (backend README).
+
 ---
 
 ## 5. Lab-trial log row (Room table `scan_log`)
@@ -224,7 +257,9 @@ wave-root-2026 (Ed25519, offline on the owner's laptop; public key in the app an
 { "admin_name": "Ana Cruz", "place_id": "batstateu", "admin_key_alg": "ES256", "admin_public_key": "<base64url SPKI DER, P-256>" }
 ```
 
-**Certificate** (given back as a QR): `WAVECERT:1:<cert_b64url>.<signature_b64url>`. The signature is Ed25519 by the root over `"WAVE-CERT-v1\n"` + the exact certificate bytes (compact JSON, sorted keys; never re-serialized to verify):
+The phone sends this request to the server and picks up its certificate there (§4 "Admin requests"); sharing it as text still works.
+
+**Certificate** (given back as a QR, or through the server): `WAVECERT:1:<cert_b64url>.<signature_b64url>`. The signature is Ed25519 by the root over `"WAVE-CERT-v1\n"` + the exact certificate bytes (compact JSON, sorted keys; never re-serialized to verify):
 ```json
 {
   "schema": "wave-admin-cert/1",

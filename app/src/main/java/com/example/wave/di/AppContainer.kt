@@ -1,5 +1,10 @@
 package com.example.wave.di
 
+import com.example.wave.alerts.AlertNavigation
+import com.example.wave.alerts.AlertNotifier
+import com.example.wave.alerts.AlertPreferences
+import com.example.wave.alerts.NotificationAccess
+import com.example.wave.alerts.SecurityAlertMonitor
 import android.content.Context
 import com.example.wave.data.ExitPathChecker
 import com.example.wave.data.LocationPermissionGate
@@ -8,6 +13,7 @@ import com.example.wave.data.QrVerifier
 import com.example.wave.data.RegistryRepository
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.admin.AdminEnrollment
+import com.example.wave.data.admin.AdminCardDelivery
 import com.example.wave.data.admin.HttpPlaceServer
 import com.example.wave.data.admin.KeystoreAdminKeys
 import com.example.wave.data.admin.PlacePublisher
@@ -125,7 +131,11 @@ class AppContainer(context: Context) {
     val adminEnrollment = AdminEnrollment(File(context.filesDir, "admin/enrolment.json"), adminKeys)
 
     /** Publish from the phone: sign the place's list with the admin key and upload it (CONTRACT §4, §7). */
-    val placePublisher = PlacePublisher(adminEnrollment, adminKeys, HttpPlaceServer(serverSettings::current))
+    private val placeServer = HttpPlaceServer(serverSettings::current)
+    val placePublisher = PlacePublisher(adminEnrollment, adminKeys, placeServer)
+
+    /** Sends this phone's admin request to the WAVE server and installs the owner's ID card when it's ready. */
+    val adminCardDelivery = AdminCardDelivery(adminEnrollment, placeServer)
 
     /** Asks the server for its registry now (debug menu's Update registry button). */
     val registrySync: suspend () -> RegistrySync = { syncingRegistry.sync(force = true) }
@@ -163,6 +173,17 @@ class AppContainer(context: Context) {
 
     val exitPathChecker: ExitPathChecker =
         exitPathFetcher?.let { ServerExitPathChecker(it, registryRepository.state, asnsFor = combinedRegistry::asnsFor) } ?: FakeExitPathChecker(store)
+
+    /** Security Alerts: the user's notification choices, Android's permission state, and the notifier. */
+    val alertPrefs = AlertPreferences(prefs)
+    private val alertNotifier = AlertNotifier(context)
+    val notificationAccess = NotificationAccess(context)
+
+    /** Watches the connection while WAVE runs; in-app warnings always, notifications when allowed. */
+    val securityAlerts = SecurityAlertMonitor(scanRepository, alertPrefs, notificationAccess, alertNotifier, appScope)
+
+    /** Which screen a tapped notification opens. */
+    val alertNavigation = AlertNavigation()
 
     private companion object {
         const val KEY_FAKE_LOCATION = "fake_location_granted"

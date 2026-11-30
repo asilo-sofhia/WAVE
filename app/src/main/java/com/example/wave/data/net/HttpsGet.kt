@@ -13,6 +13,9 @@ import java.net.HttpURLConnection
 import java.net.URLConnection
 import javax.net.ssl.HttpsURLConnection
 
+/** The server answered, but not with 200. Still an IOException, so existing callers are unchanged. */
+class HttpStatusException(val code: Int) : IOException("HTTP $code")
+
 /**
  * GET over HTTPS and return the body as UTF-8 text. Used for the WAVE server (CONTRACT §4).
  *
@@ -46,7 +49,7 @@ suspend fun httpsGet(
                 conn.readTimeout = readTimeoutMs
                 conn.setRequestProperty("Accept", "application/json")
                 val code = conn.responseCode
-                if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code")
+                if (code != HttpURLConnection.HTTP_OK) throw HttpStatusException(code)
                 conn.inputStream.use { String(it.readAtMost(maxBytes), Charsets.UTF_8) }
             } finally {
                 conn.disconnect()

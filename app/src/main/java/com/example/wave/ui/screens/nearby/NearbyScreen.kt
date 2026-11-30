@@ -41,6 +41,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -231,12 +232,24 @@ fun NearbyScreen(
 ) {
     Column(modifier.fillMaxSize()) {
         // One way to scan again: the Refresh in the summary card (as in mockup 3), so no top-bar refresh icon.
-        // The ⋮ opens Network tools (Wi-Fi radar, Manage registry).
+        // "Admin" leads to place-admin registration first; the admin tools (Wi-Fi radar, Manage registry) open
+        // only once this phone holds an approved admin ID card.
         WaveTopBar(
             title = "Nearby Networks",
             actions = {
-                IconButton(onClick = onOpenTools) {
-                    Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Network tools", tint = Navy900)
+                Row(
+                    Modifier
+                        .padding(end = Spacing.xs)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClickLabel = "Open admin access", role = Role.Button, onClick = onOpenTools)
+                        .semantics(mergeDescendants = true) { contentDescription = "Admin access" }
+                        .padding(horizontal = Spacing.s),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(painterResource(R.drawable.ic_shield_lock), contentDescription = null, tint = Navy900, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Admin", style = MaterialTheme.typography.labelLarge, color = Navy900)
                 }
             },
         )
