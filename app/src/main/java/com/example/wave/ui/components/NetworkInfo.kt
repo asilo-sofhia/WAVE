@@ -32,6 +32,9 @@ import androidx.compose.ui.unit.dp
 import com.example.wave.R
 import com.example.wave.data.fake.FakeFixtures
 import com.example.wave.model.CheckOutcome
+import com.example.wave.ui.theme.NeutralFg
+import com.example.wave.ui.theme.NeutralBg
+import com.example.wave.model.CheckKind
 import com.example.wave.model.ConnectionDetails
 import com.example.wave.model.NetworkUi
 import com.example.wave.model.Verdict
@@ -66,7 +69,14 @@ fun VerdictChecksCard(network: NetworkUi, modifier: Modifier = Modifier) {
         CardTitle("What WAVE checked")
         Text(checksSummary(network), style = MaterialTheme.typography.bodyMedium, color = Slate600)
         Spacer(Modifier.height(Spacing.s))
-        // Same layout as the "Wi-Fi details" and "Your connection" cards: padded rows split by thin dividers.
+        VerdictCheckList(network)
+    }
+}
+
+/** Every check behind the verdict as padded rows split by thin dividers (no card around it). */
+@Composable
+fun VerdictCheckList(network: NetworkUi, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth()) {
         network.checks.forEachIndexed { i, check ->
             CheckRow(check, Modifier.padding(vertical = Spacing.m))
             if (i != network.checks.lastIndex) HorizontalDivider(color = Divider)
@@ -89,24 +99,24 @@ fun checksSummary(network: NetworkUi): String {
 
 @Composable
 private fun CheckRow(check: VerdictCheck, modifier: Modifier = Modifier) {
-    val style = check.outcome.style()
+    val style = check.displayStyle()
+    val neutralHardware = check.isNeutralHardware()
+    // The neutral hardware note explains why it isn't proof, instead of repeating its label.
+    val detail = if (neutralHardware) {
+        "Real routers use these, but a fake can copy one, so this alone doesn't show the network is real."
+    } else {
+        check.detail
+    }
     Row(
         modifier.fillMaxWidth().semantics(mergeDescendants = true) {
-            contentDescription = "${check.kind.title}: ${style.label}. ${check.detail}"
+            contentDescription = "${check.kind.title}: ${style.label}. $detail"
         },
         verticalAlignment = Alignment.Top,
     ) {
         IconTile(style.icon, tint = style.fg, background = style.bg, size = 36.dp)
         Spacer(Modifier.width(Spacing.m))
         Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    check.kind.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Navy900,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(Spacing.s))
+            val pill = @Composable {
                 Text(
                     style.label,
                     style = MaterialTheme.typography.labelMedium,
@@ -116,11 +126,42 @@ private fun CheckRow(check: VerdictCheck, modifier: Modifier = Modifier) {
                         .padding(horizontal = Spacing.s, vertical = 2.dp),
                 )
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    check.kind.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Navy900,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!neutralHardware) {
+                    Spacer(Modifier.width(Spacing.s))
+                    pill()
+                }
+            }
+            // The long "Manufacturer-assigned" label sits under the title so the title stays on one line.
+            if (neutralHardware) {
+                Spacer(Modifier.height(Spacing.xs))
+                pill()
+            }
             Spacer(Modifier.height(Spacing.xs))
-            Text(check.detail, style = MaterialTheme.typography.bodyMedium, color = Slate600)
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = Slate600)
         }
     }
 }
+
+private fun VerdictCheck.isNeutralHardware() = kind == CheckKind.HARDWARE_ADDRESS && outcome == CheckOutcome.PASSED
+
+/**
+ * How a check is labelled. A manufacturer-assigned hardware address is normal, but anyone can fake one, so it
+ * doesn't show a network is real: it gets a neutral gray "Manufacturer-assigned" instead of a green "Passed".
+ * The result itself is unchanged; a made-up address on a registered name still shows as Failed.
+ */
+private fun VerdictCheck.displayStyle(): StatusStyle =
+    if (isNeutralHardware()) {
+        StatusStyle(NeutralFg, NeutralBg, R.drawable.ic_info, "Manufacturer-assigned")
+    } else {
+        outcome.style()
+    }
 
 /**
  * "Wi-Fi details": every radio reading Android gives from a scan, which is all available
