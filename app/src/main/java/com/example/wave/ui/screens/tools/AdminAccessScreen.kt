@@ -77,6 +77,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import com.example.wave.data.admin.SavedPlace
+import com.example.wave.data.admin.SavedPlacesState
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -91,6 +93,7 @@ fun installMessage(result: InstallResult): AdminMessage = when (result) {
     InstallResult.EXPIRED -> AdminMessage("This ID card has expired.", true)
     InstallResult.NOT_YET_VALID -> AdminMessage("This ID card isn't valid yet. Check the phone's date.", true)
     InstallResult.MALFORMED -> AdminMessage("This isn't a WAVE ID card.", true)
+    InstallResult.WRONG_PLACE -> AdminMessage("This ID card is for a different place. Add that place first.", true)
     InstallResult.NO_KEY -> AdminMessage("Create a request first.", true)
 }
 
@@ -122,10 +125,25 @@ fun canOpenManageRegistry(status: AdminStatus, debug: Boolean = BuildConfig.DEBU
 fun AdminStatus.adminLabel(): String? =
     (this as? AdminStatus.Enrolled)?.takeIf { it.validity == CertResult.VALID }?.let { "Admin · ${it.cert.placeName}" }
 
+/** What the "Your places" screen can do. */
+data class AdminAccessActions(
+    val back: () -> Unit = {},
+    val select: (placeId: String) -> Unit = {},
+    val startAdding: () -> Unit = {},
+    val cancelAdding: () -> Unit = {},
+    val createRequest: (name: String, placeId: String) -> Unit = { _, _ -> },
+    val share: (String) -> Unit = {},
+    val copy: (String) -> Unit = {},
+    val scanCard: () -> Unit = {},
+    val pasteCard: () -> Unit = {},
+    val remove: (placeId: String) -> Unit = {},
+    val openRegistry: () -> Unit = {},
+)
+
 /**
- * The "Manage registry" gate: this phone becomes a place admin (CONTRACT §6). It makes its own key, shares the
- * request, and installs the owner's ID card ([certText], when one was just scanned). Only a valid ID card opens
- * Manage registry; debug builds also keep "Continue without ID card" for testing.
+ * The "Manage registry" gate: this phone's saved admin places (CONTRACT §6). Each place gets its own key, shares
+ * its request, and takes the owner's ID card ([certText], when one was just scanned). Tapping a place logs in to
+ * it. Only a place with a valid ID card opens Manage registry; debug builds also keep a bypass for testing.
  */
 @Composable
 fun AdminAccessRoute(
@@ -135,55 +153,73 @@ fun AdminAccessRoute(
     onContinue: () -> Unit,
     onScanCard: () -> Unit,
 ) {
-    val enrolment = container.adminEnrollment
-    val status by enrolment.status.collectAsStateWithLifecycle()
+    val places = container.savedPlaces
+    val saved by places.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf<AdminMessage?>(null) }
     var working by remember { mutableStateOf(false) }
+    var adding by rememberSaveable { mutableStateOf(false) }
+    // A scanned card installs once: rotating or coming back must not install it again and switch the login.
+    var cardHandled by rememberSaveable(certText) { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { enrolment.refresh() }
+    fun act(action: () -> AdminMessage?) {
+        scope.launch { message = withContext(Dispatchers.IO) { adminAction(action) } }
+    }
+
+    LaunchedEffect(Unit) { places.refresh() }
     LaunchedEffect(certText) {
-        if (!certText.isNullOrBlank()) {
-            message = withContext(Dispatchers.IO) { adminAction { installMessage(enrolment.install(certText)) } }
+        if (!certText.isNullOrBlank() && !cardHandled) {
+            cardHandled = true
+            adding = false
+            message = withContext(Dispatchers.IO) { adminAction { installMessage(places.install(certText)) } }
         }
     }
 
     AdminAccessScreen(
-        status = status,
+        places = placeRows(saved),
+        active = saved.activeStatus(),
+        // Read only on a switch: asking while a key is being made would block the screen.
+        request = remember(saved.activeId) { saved.activeId?.let { places.session(it)?.enrollment?.requestText() } },
+        adding = adding,
         message = message,
         working = working,
         showDebugBypass = BuildConfig.DEBUG,
-        onBack = onBack,
-        onCreateRequest = { name, place ->
-            working = true
-            message = null
-            scope.launch {
-                message = withContext(Dispatchers.IO) { adminAction { enrolment.request(name, place); null } }
-                working = false
-            }
-        },
-        onShare = { text ->
-            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-            context.startActivity(Intent.createChooser(send, "Send your request to the WAVE owner"))
-        },
-        onCopy = { text ->
-            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("WAVE request", text))
-            message = AdminMessage("Request copied.", isError = false)
-        },
-        onScanCard = onScanCard,
-        onPasteCard = {
-            val pasted = context.clipboardText()
-            if (pasted.isNullOrBlank()) {
-                message = AdminMessage("Copy the ID card text first.", true)
-            } else {
-                scope.launch { message = withContext(Dispatchers.IO) { adminAction { installMessage(enrolment.install(pasted)) } } }
-            }
-        },
-        onStartOver = {
-            scope.launch { message = withContext(Dispatchers.IO) { adminAction { enrolment.remove(); null } } }
-        },
-        onContinue = onContinue,
+        actions = AdminAccessActions(
+            back = onBack,
+            select = { id -> act { places.select(id); null } },
+            startAdding = { message = null; adding = true },
+            cancelAdding = { message = null; adding = false },
+            createRequest = { name, place ->
+                working = true
+                message = null
+                scope.launch {
+                    val problem = withContext(Dispatchers.IO) { adminAction { places.add(name, place); null } }
+                    message = problem
+                    if (problem == null) adding = false
+                    working = false
+                }
+            },
+            share = { text ->
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                context.startActivity(Intent.createChooser(send, "Send your request to the WAVE owner"))
+            },
+            copy = { text ->
+                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("WAVE request", text))
+                message = AdminMessage("Request copied.", isError = false)
+            },
+            scanCard = onScanCard,
+            pasteCard = {
+                val pasted = context.clipboardText()
+                if (pasted.isNullOrBlank()) {
+                    message = AdminMessage("Copy the ID card text first.", true)
+                } else {
+                    act { installMessage(places.install(pasted)) }
+                }
+            },
+            remove = { id -> act { places.remove(id); null } },
+            openRegistry = onContinue,
+        ),
     )
 }
 
@@ -192,23 +228,23 @@ private fun Context.clipboardText(): String? =
 
 @Composable
 fun AdminAccessScreen(
-    status: AdminStatus,
+    places: List<PlaceRow>,
+    /** The logged-in place's status (NotStarted when none is). */
+    active: AdminStatus,
+    /** The logged-in place's request text, kept after its card is installed (for renewals). */
+    request: String?,
+    adding: Boolean,
     message: AdminMessage?,
-    onBack: () -> Unit,
-    onCreateRequest: (name: String, placeId: String) -> Unit,
-    onShare: (String) -> Unit,
-    onCopy: (String) -> Unit,
-    onScanCard: () -> Unit,
-    onPasteCard: () -> Unit,
-    onStartOver: () -> Unit,
-    onContinue: () -> Unit,
+    actions: AdminAccessActions,
     modifier: Modifier = Modifier,
     working: Boolean = false,
     showDebugBypass: Boolean = false,
 ) {
-    var confirmStartOver by remember { mutableStateOf(false) }
+    var confirmRemove by remember { mutableStateOf<String?>(null) }
+    val current = places.firstOrNull { it.loggedIn }
+    val showForm = places.isEmpty() || adding
     Column(modifier.fillMaxSize()) {
-        WaveTopBar(title = null, onBack = onBack)
+        WaveTopBar(title = null, onBack = actions.back)
         WaveCard(
             Modifier
                 .fillMaxWidth()
@@ -216,29 +252,38 @@ fun AdminAccessScreen(
                 .padding(start = Spacing.gutter, end = Spacing.gutter, bottom = Spacing.l),
         ) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
-                when (status) {
-                    AdminStatus.NotStarted -> NotStartedContent(working, onCreateRequest)
-                    is AdminStatus.Requested -> RequestedContent(status, onShare, onCopy, onScanCard, onPasteCard)
-                    is AdminStatus.Enrolled -> EnrolledContent(status, onContinue)
+                if (showForm) {
+                    NewPlaceContent(first = places.isEmpty(), working, actions)
+                } else {
+                    Title("Your places")
+                    PlaceList(places, actions.select)
+                    SecondaryButton("Add a place", onClick = actions.startAdding)
+                    when (active) {
+                        AdminStatus.NotStarted -> Body("Tap a place to log in.")
+                        is AdminStatus.Requested -> RequestedContent(active, actions)
+                        is AdminStatus.Enrolled -> EnrolledContent(active, request, actions)
+                    }
                 }
                 if (message != null) MessageLine(message)
-                if (status != AdminStatus.NotStarted) {
-                    val label = if (status is AdminStatus.Enrolled && status.validity == CertResult.VALID) "Remove admin from this phone" else "Start over"
-                    WaveTextButton(label, onClick = { confirmStartOver = true }, color = Danger)
+                if (!showForm) {
+                    PrimaryButton("Open Manage registry", onClick = actions.openRegistry, enabled = current?.ready == true)
+                    if (current != null) {
+                        WaveTextButton("Remove this place", onClick = { confirmRemove = current.placeId }, color = Danger)
+                    }
                 }
-                if (showDebugBypass && status.adminLabel() == null) {
-                    WaveTextButton("Continue without ID card (debug)", onClick = onContinue, color = Slate600)
+                if (showDebugBypass && !adding && current?.ready != true) {
+                    WaveTextButton("Continue without ID card (debug)", onClick = actions.openRegistry, color = Slate600)
                 }
             }
         }
     }
-    if (confirmStartOver) {
+    confirmRemove?.let { placeId ->
         AlertDialog(
-            onDismissRequest = { confirmStartOver = false },
-            title = { Text("Remove admin from this phone?") },
-            text = { Text("This deletes this phone's admin key and ID card. You'll need a new ID card from the WAVE owner.") },
-            confirmButton = { WaveTextButton("Remove", onClick = { confirmStartOver = false; onStartOver() }, color = Danger) },
-            dismissButton = { WaveTextButton("Cancel", onClick = { confirmStartOver = false }) },
+            onDismissRequest = { confirmRemove = null },
+            title = { Text("Remove $placeId from this phone?") },
+            text = { Text("This deletes its key, ID card and access point list from this phone. Its published list stays on the server.") },
+            confirmButton = { WaveTextButton("Remove", onClick = { confirmRemove = null; actions.remove(placeId) }, color = Danger) },
+            dismissButton = { WaveTextButton("Cancel", onClick = { confirmRemove = null }) },
         )
     }
 }
@@ -255,12 +300,12 @@ private fun Title(text: String) = Text(
 private fun Body(text: String) = Text(text, style = MaterialTheme.typography.bodyLarge, color = Slate600)
 
 @Composable
-private fun NotStartedContent(working: Boolean, onCreateRequest: (String, String) -> Unit) {
+private fun NewPlaceContent(first: Boolean, working: Boolean, actions: AdminAccessActions) {
     var name by rememberSaveable { mutableStateOf("") }
     var place by rememberSaveable { mutableStateOf("") }
     val problem = AdminRequest.problem(name, place)
-    Title("Become a place admin")
-    Body("Ask the WAVE owner for an admin ID card. Your phone makes its own key; it never leaves this phone.")
+    Title(if (first) "Become a place admin" else "Add a place")
+    Body("Ask the WAVE owner for an admin ID card. Your phone makes a key for this place; it never leaves this phone.")
     OutlinedTextField(
         value = name,
         onValueChange = { name = it },
@@ -277,17 +322,12 @@ private fun NotStartedContent(working: Boolean, onCreateRequest: (String, String
         supportingText = { if (name.isNotEmpty() && place.isNotEmpty() && problem != null) Text(problem) },
         modifier = Modifier.fillMaxWidth(),
     )
-    PrimaryButton("Create request", onClick = { onCreateRequest(name, place) }, enabled = problem == null, loading = working)
+    PrimaryButton("Create request", onClick = { actions.createRequest(name, place) }, enabled = problem == null, loading = working)
+    if (!first) SecondaryButton("Cancel", onClick = actions.cancelAdding)
 }
 
 @Composable
-private fun RequestedContent(
-    status: AdminStatus.Requested,
-    onShare: (String) -> Unit,
-    onCopy: (String) -> Unit,
-    onScanCard: () -> Unit,
-    onPasteCard: () -> Unit,
-) {
+private fun RequestedContent(status: AdminStatus.Requested, actions: AdminAccessActions) {
     Title("Send your request")
     Body("Send this to the WAVE owner. They'll send back an ID card QR for ${status.placeId}. It only works on this phone.")
     SelectionContainer {
@@ -302,16 +342,24 @@ private fun RequestedContent(
                 .padding(Spacing.m),
         )
     }
-    PrimaryButton("Share request", onClick = { onShare(status.request) })
-    SecondaryButton("Copy request", onClick = { onCopy(status.request) })
+    CardActions(status.request, actions)
+}
+
+/** Send the request, then bring the ID card back. */
+@Composable
+private fun CardActions(request: String?, actions: AdminAccessActions) {
+    if (request != null) {
+        PrimaryButton("Share request", onClick = { actions.share(request) })
+        SecondaryButton("Copy request", onClick = { actions.copy(request) })
+    }
     Spacer(Modifier.height(Spacing.s))
     Body("Got the ID card?")
-    PrimaryButton("Scan ID card", onClick = onScanCard, icon = R.drawable.ic_grid)
-    SecondaryButton("Paste ID card text", onClick = onPasteCard)
+    PrimaryButton("Scan ID card", onClick = actions.scanCard, icon = R.drawable.ic_grid)
+    SecondaryButton("Paste ID card text", onClick = actions.pasteCard)
 }
 
 @Composable
-private fun EnrolledContent(status: AdminStatus.Enrolled, onContinue: () -> Unit) {
+private fun EnrolledContent(status: AdminStatus.Enrolled, request: String?, actions: AdminAccessActions) {
     val cert = status.cert
     val valid = status.validity == CertResult.VALID
     StatusBadge(
@@ -328,7 +376,13 @@ private fun EnrolledContent(status: AdminStatus.Enrolled, onContinue: () -> Unit
             else -> "${cert.placeName} (${cert.placeId}). ID card valid until ${DATE.format(cert.expiresAt)}."
         },
     )
-    if (valid) PrimaryButton("Open Manage registry", onClick = onContinue)
+    if (!valid) {
+        CardActions(request, actions)
+    } else if (request != null) {
+        Body("To renew this card, send the same request to the WAVE owner again.")
+        SecondaryButton("Share request", onClick = { actions.share(request) })
+        SecondaryButton("Copy request", onClick = { actions.copy(request) })
+    }
 }
 
 @Composable
@@ -375,14 +429,28 @@ private val previewCert = AdminCertificate(
 )
 private val previewRequest = AdminStatus.Requested("Ana Cruz", "batstateu", "WAVEREQ:1:eyJhZG1pbl9rZXlfYWxnIjoiRVMyNTYiLCJhZG1pbl9uYW1lIjoiQW5hIENydXoiLCJwbGFjZV9pZCI6ImJhdHN0YXRldSJ9")
 
+/** [active] is the logged-in place's status; a second, ready place sits below it. */
 @Composable
-private fun Preview(status: AdminStatus, message: AdminMessage? = null) = WAVETheme {
+private fun Preview(
+    active: AdminStatus,
+    message: AdminMessage? = null,
+    adding: Boolean = false,
+    onePlaceSaved: Boolean = active != AdminStatus.NotStarted,
+) = WAVETheme {
+    val other = SavedPlace("universe2", AdminStatus.Enrolled(previewCert.copy(placeName = "Universe 2"), CertResult.VALID))
+    val places = buildList {
+        if (active != AdminStatus.NotStarted) add(SavedPlace("batstateu", active))
+        if (onePlaceSaved) add(other)
+    }
     WaveBackground {
-        AdminAccessScreen(status, message, {}, { _, _ -> }, {}, {}, {}, {}, {}, {}, showDebugBypass = true)
+        AdminAccessScreen(
+            placeRows(SavedPlacesState(places, "batstateu")), active, previewRequest.request, adding, message,
+            AdminAccessActions(), showDebugBypass = true,
+        )
     }
 }
 
-@Preview(showSystemUi = true, name = "Not started")
+@Preview(showSystemUi = true, name = "No places")
 @Composable
 private fun NotStartedPreview() = Preview(AdminStatus.NotStarted)
 
@@ -390,18 +458,30 @@ private fun NotStartedPreview() = Preview(AdminStatus.NotStarted)
 @Composable
 private fun NoScreenLockPreview() = Preview(AdminStatus.NotStarted, NO_SCREEN_LOCK)
 
-@Preview(showSystemUi = true, name = "Requested")
+@Preview(showSystemUi = true, name = "Adding a place")
+@Composable
+private fun AddingPreview() = Preview(previewRequest, adding = true)
+
+@Preview(showSystemUi = true, name = "No place logged in")
+@Composable
+private fun LoggedOutPreview() = Preview(AdminStatus.NotStarted, onePlaceSaved = true)
+
+@Preview(showSystemUi = true, name = "Waiting for ID card", heightDp = 1200)
 @Composable
 private fun RequestedPreview() = Preview(previewRequest)
 
-@Preview(showSystemUi = true, name = "Requested - card for another phone")
+@Preview(showSystemUi = true, name = "Card for a different place", heightDp = 1200)
 @Composable
-private fun OtherPhonePreview() = Preview(previewRequest, installMessage(InstallResult.NOT_THIS_PHONE))
+private fun WrongPlacePreview() = Preview(previewRequest, installMessage(InstallResult.WRONG_PLACE))
 
-@Preview(showSystemUi = true, name = "Enrolled (verified)")
+@Preview(showSystemUi = true, name = "Ready (verified)", heightDp = 1200)
 @Composable
 private fun EnrolledPreview() = Preview(AdminStatus.Enrolled(previewCert, CertResult.VALID), installMessage(InstallResult.INSTALLED))
 
-@Preview(showSystemUi = true, name = "Expired")
+@Preview(showSystemUi = true, name = "Expired", heightDp = 1200)
 @Composable
 private fun ExpiredPreview() = Preview(AdminStatus.Enrolled(previewCert, CertResult.EXPIRED))
+
+@Preview(showSystemUi = true, name = "Not valid yet", heightDp = 1200)
+@Composable
+private fun NotYetValidPreview() = Preview(AdminStatus.Enrolled(previewCert, CertResult.NOT_YET_VALID))

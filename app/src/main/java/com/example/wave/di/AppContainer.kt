@@ -7,10 +7,11 @@ import com.example.wave.data.NetworkClassifier
 import com.example.wave.data.QrVerifier
 import com.example.wave.data.RegistryRepository
 import com.example.wave.data.ScanRepository
-import com.example.wave.data.admin.AdminEnrollment
 import com.example.wave.data.admin.HttpPlaceServer
 import com.example.wave.data.admin.KeystoreAdminKeys
 import com.example.wave.data.admin.PlacePublisher
+import com.example.wave.data.admin.PlaceSession
+import com.example.wave.data.admin.SavedPlaces
 import com.example.wave.data.admin.RegistryDraftStore
 import com.example.wave.data.admin.SignalTracker
 import com.example.wave.data.exitpath.ExitPathFetcher
@@ -116,16 +117,21 @@ class AppContainer(context: Context) {
         CombinedRegistryRepository(syncingRegistry, placeLists.lists, { placeLists.sync() }, appScope)
     val registryRepository: RegistryRepository = combinedRegistry
 
-    /** Campus admin tools: the registry draft (saved on this phone) and the signal seen per access point this session. */
-    val registryDraft = RegistryDraftStore(File(context.filesDir, "admin/draft.json"))
+    /** The places this phone is a saved admin for (CONTRACT §6), each with its own Keystore key, card and list. */
+    val savedPlaces = SavedPlaces(File(context.filesDir, "admin"), keyFor = { KeystoreAdminKeys(context, it) })
+
+    /**
+     * Debug builds without a logged-in place keep this scratch list. Declared after [savedPlaces], which first moves
+     * an older version's list (the same file) to its place.
+     */
+    val scratchDraft = RegistryDraftStore(File(context.filesDir, "admin/draft.json"))
+
+    /** The signal seen per access point this session: measurements, so shared by every place. */
     val signalTracker = SignalTracker()
 
-    /** This phone as a place admin: its own Keystore key and the owner's ID card (CONTRACT §6). */
-    private val adminKeys = KeystoreAdminKeys(context)
-    val adminEnrollment = AdminEnrollment(File(context.filesDir, "admin/enrolment.json"), adminKeys)
-
-    /** Publish from the phone: sign the place's list with the admin key and upload it (CONTRACT §4, §7). */
-    val placePublisher = PlacePublisher(adminEnrollment, adminKeys, HttpPlaceServer(serverSettings::current))
+    /** Publish from the phone: sign that place's list with its key and upload it (CONTRACT §4, §7). */
+    fun placePublisher(session: PlaceSession) =
+        PlacePublisher(session.enrollment, session.signer, HttpPlaceServer(serverSettings::current))
 
     /** Asks the server for its registry now (debug menu's Update registry button). */
     val registrySync: suspend () -> RegistrySync = { syncingRegistry.sync(force = true) }

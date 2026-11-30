@@ -31,10 +31,10 @@ class PublishMessageTest {
     fun phoneSideOutcomes() {
         assertEquals("Can't reach the WAVE server. Try again in a minute.", msg(PublishOutcome.ServerUnreachable))
         assertEquals("Not published: unlock was cancelled.", msg(PublishOutcome.NeedsUnlock))
-        assertEquals("This phone's admin key is gone. Remove admin and enrol again.", msg(PublishOutcome.KeyGone))
+        assertEquals("This phone's key for this place is gone. Remove the place and add it again.", msg(PublishOutcome.KeyGone))
         assertEquals("Install your admin ID card first.", msg(PublishOutcome.NotAdmin))
         assertEquals(
-            "Couldn't sign on this phone. Try again; if it keeps failing, remove admin and enrol again.",
+            "Couldn't sign on this phone. Try again; if it keeps failing, remove the place and add it again.",
             msg(PublishOutcome.CouldNotSign),
         )
         assertEquals("Approve at least one network first.", msg(PublishOutcome.NothingToPublish))

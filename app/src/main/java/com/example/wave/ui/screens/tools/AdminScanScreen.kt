@@ -24,6 +24,7 @@ import com.example.wave.R
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.admin.RegistryDraft
 import com.example.wave.data.admin.RegistryDraftStore
+import com.example.wave.BuildConfig
 import com.example.wave.data.admin.SignalTracker
 import com.example.wave.data.fake.FakeFixtures
 import com.example.wave.data.registryOrNull
@@ -64,6 +65,10 @@ sealed interface AdminScanUiState {
         val accessPoints: List<NetworkUi>,
         val draft: RegistryDraft?,
         val message: String? = null,
+        /** Names the place whose list Approve / Block write to. */
+        val placeLabel: String? = null,
+        /** Why Approve / Block are off: there is no list to write to. */
+        val lockedReason: String? = null,
     ) : AdminScanUiState
 }
 
@@ -74,46 +79,51 @@ sealed interface AdminScanUiState {
 class AdminScanViewModel(
     private val repo: ScanRepository,
     bssid: String,
-    private val draftStore: RegistryDraftStore,
+    /** The logged-in place's list, or null when no place is logged in. */
+    private val draftStore: RegistryDraftStore?,
     private val tracker: SignalTracker,
     currentRegistry: () -> Registry?,
 ) : ViewModel() {
     private val snapshot = repo.findNetwork(bssid)
     private val message = MutableStateFlow<String?>(null)
+    private val locked = if (draftStore == null) NO_PLACE_REASON else null
 
     val state: StateFlow<AdminScanUiState> =
-        combine(repo.connection, draftStore.draft, message) { connected, draft, msg ->
+        combine(repo.connection, draftStore?.draft ?: MutableStateFlow(null), message) { connected, draft, msg ->
             val network = connected?.takeIf { it.bssid.equals(bssid, ignoreCase = true) } ?: snapshot
             if (network == null) AdminScanUiState.NotFound
-            else AdminScanUiState.Loaded(network, aps(network), draft, msg)
+            else AdminScanUiState.Loaded(network, aps(network), draft, msg, lockedReason = locked)
         }.stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5_000),
-            snapshot?.let { AdminScanUiState.Loaded(it, aps(it), draftStore.draft.value) } ?: AdminScanUiState.NotFound,
+            snapshot?.let { AdminScanUiState.Loaded(it, aps(it), draftStore?.draft?.value, lockedReason = locked) }
+                ?: AdminScanUiState.NotFound,
         )
 
     init {
-        viewModelScope.launch { draftStore.load(currentRegistry()) }
+        viewModelScope.launch { draftStore?.load(currentRegistry()) }
         // What this screen shows counts towards each radio's normal signal range, like a radar pass.
         snapshot?.let { n -> aps(n).forEach { tracker.record(it.bssid.lowercase(Locale.ROOT), it.signal) } }
     }
 
     fun approve() {
+        val store = draftStore ?: return
         val loaded = state.value as? AdminScanUiState.Loaded ?: return
         val rows = reviewAps(loaded.accessPoints, tracker::range)
         val targets = adminApproveTargets(rows)
         viewModelScope.launch {
-            draftStore.update { it.approve(approvalsFor(loaded.network, rows, targets, building = "")) }
+            store.update { it.approve(approvalsFor(loaded.network, rows, targets, building = "")) }
             message.value = "Approved ${targets.size} access point${if (targets.size == 1) "" else "s"}. It's in Manage registry."
         }
     }
 
     fun block() {
+        val store = draftStore ?: return
         val loaded = state.value as? AdminScanUiState.Loaded ?: return
         val targets = adminBlockTargets(reviewAps(loaded.accessPoints, tracker::range))
         val name = loaded.network.ssid.takeUnless { it == RegistryClassifier.HIDDEN_NAME }.orEmpty()
         viewModelScope.launch {
-            draftStore.update { d -> targets.fold(d) { acc, b -> acc.block(b, name, "Blocked on the admin scan") } }
+            store.update { d -> targets.fold(d) { acc, b -> acc.block(b, name, "Blocked on the admin scan") } }
             message.value = "Blocked ${targets.size} access point${if (targets.size == 1) "" else "s"}. It's in Manage registry."
         }
     }
@@ -131,17 +141,22 @@ fun AdminScanRoute(
     onOpenNetwork: (bssid: String) -> Unit,
     onViewDetails: (AdminTab) -> Unit,
 ) {
-    val vm = waveViewModel(key = "adminscan-$bssid") {
+    val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+    val session = saved.activeId?.let { container.savedPlaces.session(it) }
+    val list = adminListFor(session, container.scratchDraft, BuildConfig.DEBUG)
+    val vm = waveViewModel(key = "adminscan-$bssid-${System.identityHashCode(list)}") {
         AdminScanViewModel(
             container.scanRepository,
             bssid,
-            container.registryDraft,
+            list,
             container.signalTracker,
             { container.registryRepository.state.value.registryOrNull },
         )
     }
     val state by vm.state.collectAsStateWithLifecycle()
-    AdminScanScreen(state, onBack, onApprove = vm::approve, onBlock = vm::block, onOpenNetwork = onOpenNetwork, onViewDetails = onViewDetails)
+    val label = placeHeader(saved.activeStatus()) ?: NO_PLACE_DEBUG_HEADER.takeIf { list != null }
+    val shown = (state as? AdminScanUiState.Loaded)?.copy(placeLabel = label) ?: state
+    AdminScanScreen(shown, onBack, onApprove = vm::approve, onBlock = vm::block, onOpenNetwork = onOpenNetwork, onViewDetails = onViewDetails)
 }
 
 // ---- Screen ----
@@ -185,6 +200,7 @@ private fun Loaded(
         Spacer(Modifier.width(Spacing.s))
         StatusPill(status.style())
     }
+    state.placeLabel?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = Slate600) }
 
     network.connection?.let { ConnectionCard(it) }
     NetworkMetricsCard(network)
@@ -205,7 +221,8 @@ private fun Loaded(
         }
         if (status == DraftStatus.NEW) approveNote(network, rows)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Slate600) }
         state.message?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Navy900) }
-        if (state.draft == null) CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+        state.lockedReason?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Navy900) }
+        if (state.draft == null && state.lockedReason == null) CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
     }
 }
 
@@ -244,6 +261,12 @@ private fun AdminScanApprovedPreview() = PreviewOf(
 @Composable
 private fun AdminScanMadeUpPreview() = PreviewOf(
     AdminScanUiState.Loaded(FakeFixtures.twin, listOf(FakeFixtures.twin), RegistryDraft.empty(1)),
+)
+
+@Preview(showSystemUi = true, name = "No place logged in")
+@Composable
+private fun AdminScanLockedPreview() = PreviewOf(
+    AdminScanUiState.Loaded(FakeFixtures.campus, listOf(FakeFixtures.campus), null, lockedReason = NO_PLACE_REASON),
 )
 
 @Preview(showSystemUi = true, name = "Not found")

@@ -22,15 +22,20 @@ import java.time.Instant
 import java.util.Base64
 
 /** A phone key that lives in memory (the real one is in Android Keystore). */
-class FakeAdminKeys : AdminKeys, AdminSigner {
+class FakeAdminKeys : AdminKey {
     var pair: KeyPair? = null
+    /** Set to make [create] fail like a phone without a screen lock. */
+    var createFailure: Exception? = null
     var created = 0
     var signed = 0
     /** Set to make [sign] fail like the Keystore does. */
     var signFailure: Exception? = null
     val spki: ByteArray? get() = pair?.public?.encoded
     override fun publicKey(): ByteArray? = spki
-    override fun create(): ByteArray = (pair ?: newPair().also { pair = it; created++ }).public.encoded
+    override fun create(): ByteArray {
+        createFailure?.let { throw it }
+        return (pair ?: newPair().also { pair = it; created++ }).public.encoded
+    }
     override fun delete() { pair = null }
     override fun sign(data: ByteArray): ByteArray {
         signFailure?.let { throw it }
