@@ -1,5 +1,7 @@
 package com.example.wave
 
+import com.example.wave.alerts.AlertNotifier
+import androidx.compose.runtime.LaunchedEffect
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -57,11 +59,25 @@ fun WaveApp(container: AppContainer) {
                 val selectedTab = remember(backStack) { nav.currentTab() }
                 val start = remember { if (container.onboarding.splashSeen) Routes.HOME else Routes.SPLASH }
 
+                // A tapped security-alert notification: open its screen once past the splash / permission steps.
+                val pendingOpen by container.alertNavigation.pending.collectAsStateWithLifecycle()
+                LaunchedEffect(pendingOpen, currentRoute) {
+                    val open = pendingOpen ?: return@LaunchedEffect
+                    if (currentRoute == null || currentRoute == Routes.SPLASH || currentRoute == Routes.PERMISSION) return@LaunchedEffect
+                    container.alertNavigation.consume()
+                    when {
+                        open == AlertNotifier.OPEN_MONITOR -> nav.navigateToTab(Tab.MONITOR)
+                        open.startsWith(AlertNotifier.OPEN_DETAIL_PREFIX) ->
+                            nav.navigate(Routes.detail(open.removePrefix(AlertNotifier.OPEN_DETAIL_PREFIX)))
+                    }
+                }
+
                 Scaffold(
                     containerColor = Color.Transparent,
                     bottomBar = {
                         if (currentRoute in Routes.withBottomBar) {
-                            WaveBottomBar(selected = selectedTab, onSelect = { nav.navigateToTab(it) })
+                            val unread by container.securityAlerts.unreadCount.collectAsStateWithLifecycle()
+                            WaveBottomBar(selected = selectedTab, onSelect = { nav.navigateToTab(it) }, unreadAlerts = unread)
                         }
                     },
                 ) { padding ->

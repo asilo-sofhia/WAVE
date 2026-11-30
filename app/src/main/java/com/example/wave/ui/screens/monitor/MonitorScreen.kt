@@ -81,6 +81,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.wave.R
+import com.example.wave.ui.theme.UnknownFg
+import com.example.wave.ui.theme.UnknownBg
+import com.example.wave.ui.components.rememberEnableNotifications
+import com.example.wave.ui.components.WaveTextButton
+import com.example.wave.domain.summary
+import com.example.wave.domain.SecurityAlert
 import com.example.wave.data.ExitPathChecker
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.fake.FakeFixtures
@@ -184,7 +190,26 @@ fun MonitorRoute(
 ) {
     val vm = waveViewModel { MonitorViewModel(container.scanRepository, container.exitPathChecker) }
     val state by vm.state.collectAsStateWithLifecycle()
-    MonitorScreen(state = state, onDisconnectNow = onDisconnectNow, onOpenTab = onOpenTab, onOpenNetwork = onOpenNetwork)
+    val alerts by container.securityAlerts.active.collectAsStateWithLifecycle()
+    // One-time, dismissible offer to get these warnings as Android notifications (never forced, never on start-up).
+    val prefs = container.alertPrefs
+    val allowed by container.notificationAccess.allowed.collectAsStateWithLifecycle()
+    val wantsNotifications by prefs.notifications.collectAsStateWithLifecycle()
+    val promptDismissed by prefs.promptDismissed.collectAsStateWithLifecycle()
+    val enableNotifications = rememberEnableNotifications(prefs, container.notificationAccess)
+    MonitorScreen(
+        state = state,
+        onDisconnectNow = onDisconnectNow,
+        onOpenTab = onOpenTab,
+        onOpenNetwork = onOpenNetwork,
+        alerts = alerts,
+        notificationPrompt = !allowed && wantsNotifications && !promptDismissed,
+        onEnableNotifications = {
+            prefs.dismissPrompt()
+            enableNotifications()
+        },
+        onDismissPrompt = prefs::dismissPrompt,
+    )
 }
 
 // ---- Screen (layout follows docs/mockups/5 - Monitor Screen.png) ----
@@ -196,6 +221,12 @@ fun MonitorScreen(
     onOpenTab: (Tab) -> Unit,
     modifier: Modifier = Modifier,
     onOpenNetwork: (bssid: String) -> Unit = {},
+    /** Security alerts for the current connection (in-app warnings, always shown). */
+    alerts: List<SecurityAlert> = emptyList(),
+    /** Show the one-time "get these as notifications" card. */
+    notificationPrompt: Boolean = false,
+    onEnableNotifications: () -> Unit = {},
+    onDismissPrompt: () -> Unit = {},
 ) {
     Column(modifier.fillMaxSize()) {
         WaveTopBar(title = "Connection Monitor")
@@ -233,6 +264,9 @@ fun MonitorScreen(
                     val density = LocalDensity.current
                     var advancedHeaderPx by remember { mutableIntStateOf(0) }
                     val advancedCollapsed = if (advancedHeaderPx > 0) with(density) { advancedHeaderPx.toDp() } + ADVANCED_PADDING * 2 else 60.dp
+                    // Security warnings (and the one-time notification card) sit between the hero and the details and
+                    // push the rest down (the page scrolls); the cards keep their normal size.
+                    val showAlerts = alerts.isNotEmpty() || notificationPrompt
                     val shared = (maxHeight - Spacing.m * 2 - advancedCollapsed).coerceAtLeast(0.dp)
                     val heroHeight = shared * (1.3f / 2.3f)
                     val detailsHeight = shared * (1f / 2.3f)
@@ -273,6 +307,16 @@ fun MonitorScreen(
                                     icon = R.drawable.ic_warning,
                                     containerColor = Danger,
                                 )
+                            }
+                        }
+                        if (showAlerts) {
+                            Spacer(Modifier.height(Spacing.m))
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(Spacing.s),
+                            ) {
+                                alerts.forEach { alert -> AlertBanner(alert, onReview = onOpenNetwork) }
+                                if (notificationPrompt) NotificationPromptCard(onEnableNotifications, onDismissPrompt)
                             }
                         }
                         Spacer(Modifier.height(Spacing.m))
@@ -513,6 +557,57 @@ private fun DetailsCard(
 }
 
 private val ADVANCED_PADDING = 6.dp
+
+/**
+ * In-app security warning for the current connection. Caution (amber): a suspicious access point uses this
+ * network's name, or the phone moved to an unverified access point. Warning (red): it moved to one that failed
+ * the registry check. "Review" opens that access point's details. Shown whatever the notification settings are.
+ */
+@Composable
+private fun AlertBanner(alert: SecurityAlert, onReview: (String) -> Unit) {
+    val (warning, title, body, bssid) = alert.summary()
+    val shape = RoundedCornerShape(20.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(if (warning) WarningBg else UnknownBg, shape)
+            .padding(start = Spacing.m, top = Spacing.s, bottom = Spacing.s, end = Spacing.xs)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(R.drawable.ic_warning), null, tint = if (warning) WarningFg else UnknownFg, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(Spacing.s))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = Navy900)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = Navy900)
+        }
+        WaveTextButton("Review", onClick = { onReview(bssid) })
+    }
+}
+
+/** One-time offer to also get the warnings as Android notifications. "Not now" hides it for good. */
+@Composable
+private fun NotificationPromptCard(onEnable: () -> Unit, onDismiss: () -> Unit) {
+    val shape = RoundedCornerShape(20.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Color.White.copy(alpha = 0.92f), shape)
+            .padding(start = Spacing.m, top = Spacing.s, end = Spacing.xs, bottom = Spacing.xs),
+    ) {
+        Text("Get security alerts as notifications?", style = MaterialTheme.typography.titleSmall, color = Navy900)
+        Text(
+            "WAVE can notify you if a suspicious access point appears while it's running. Change it anytime in the Alerts tab.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Slate600,
+            modifier = Modifier.padding(end = Spacing.s),
+        )
+        Row(Modifier.align(Alignment.End)) {
+            WaveTextButton("Not now", onClick = onDismiss, color = Slate600)
+            WaveTextButton("Turn on", onClick = onEnable)
+        }
+    }
+}
 
 /**
  * "Advanced Connection Details": the live connection diagnostics (IP address, gateway, DNS servers, link speed), collapsed by

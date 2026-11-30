@@ -70,6 +70,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.distinctUntilChanged
+import com.example.wave.domain.SecurityAlert
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -86,7 +90,8 @@ sealed interface HomeCheck {
     }
 }
 
-data class HomeUiState(val ssid: String?, val check: HomeCheck) {
+/** [caution]: a security alert applies to the current connection (suspicious access point nearby, or a switch). */
+data class HomeUiState(val ssid: String?, val check: HomeCheck, val caution: Boolean = false) {
     val mood: WaveyMood
         get() = when (check) {
             HomeCheck.NotChecked, HomeCheck.NotOnWifi -> WaveyMood.NORMAL
@@ -102,19 +107,30 @@ data class HomeUiState(val ssid: String?, val check: HomeCheck) {
 class HomeViewModel(
     private val repo: ScanRepository,
     private val exitPath: ExitPathChecker,
+    alerts: StateFlow<List<SecurityAlert>> = MutableStateFlow(emptyList()),
 ) : ViewModel() {
     private val check = MutableStateFlow<HomeCheck>(HomeCheck.NotChecked)
     private var job: Job? = null
 
-    val state: StateFlow<HomeUiState> = combine(repo.connection, check) { connection, check ->
+    val state: StateFlow<HomeUiState> = combine(repo.connection, check, alerts) { connection, check, alerts ->
         val shown = when {
             check == HomeCheck.Checking -> check
             connection == null -> HomeCheck.NotOnWifi
             check is HomeCheck.Checked && check.network.bssid != connection.bssid -> HomeCheck.NotChecked
             else -> check
         }
-        HomeUiState(ssid = connection?.ssid, check = shown)
+        HomeUiState(ssid = connection?.ssid, check = shown, caution = connection != null && alerts.isNotEmpty())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeUiState(repo.connection.value?.ssid, HomeCheck.NotChecked))
+
+    init {
+        // Android switched the connection to another access point after a check: check the new one right away,
+        // so Home shows its real status instead of an outdated result.
+        viewModelScope.launch {
+            repo.connection.map { it?.bssid }.distinctUntilChanged().drop(1).collect { bssid ->
+                if (bssid != null && check.value is HomeCheck.Checked) onCheckWifi()
+            }
+        }
+    }
 
     fun onCheckWifi() {
         job?.cancel()
@@ -142,7 +158,7 @@ fun HomeRoute(
     onOpenTab: (Tab) -> Unit,
     onDisconnectNow: (List<WarningReason>) -> Unit,
 ) {
-    val vm = waveViewModel { HomeViewModel(container.scanRepository, container.exitPathChecker) }
+    val vm = waveViewModel { HomeViewModel(container.scanRepository, container.exitPathChecker, container.securityAlerts.active) }
     val state by vm.state.collectAsStateWithLifecycle()
     HomeScreen(
         state = state,
@@ -340,7 +356,12 @@ private fun healthStyle(state: HomeUiState): StatusStyle? = when (val c = state.
 
 private fun healthLabel(state: HomeUiState): String = healthStyle(state)?.label ?: "Not checked"
 
-private fun hintText(state: HomeUiState): String = when (val c = state.check) {
+/** A security alert outranks the routine line (but not "unsafe", which is already the strongest warning). */
+private fun hintText(state: HomeUiState): String =
+    if (state.caution && !state.unsafe) "Caution: WAVE spotted a security alert for this Wi-Fi. Review it in Monitor."
+    else routineHint(state)
+
+private fun routineHint(state: HomeUiState): String = when (val c = state.check) {
     HomeCheck.NotChecked -> "Your network has not been checked yet."
     HomeCheck.Checking -> "This takes a few seconds."
     HomeCheck.NotOnWifi -> "Connect to Wi-Fi to check it."
