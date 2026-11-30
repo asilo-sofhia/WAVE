@@ -1,5 +1,10 @@
 package com.example.wave.di
 
+import com.example.wave.alerts.AlertNavigation
+import com.example.wave.alerts.AlertNotifier
+import com.example.wave.alerts.AlertPreferences
+import com.example.wave.alerts.NotificationAccess
+import com.example.wave.alerts.SecurityAlertMonitor
 import android.content.Context
 import com.example.wave.data.ExitPathChecker
 import com.example.wave.data.LocationPermissionGate
@@ -7,6 +12,7 @@ import com.example.wave.data.NetworkClassifier
 import com.example.wave.data.QrVerifier
 import com.example.wave.data.RegistryRepository
 import com.example.wave.data.ScanRepository
+import com.example.wave.data.admin.AdminCardDelivery
 import com.example.wave.data.admin.HttpPlaceServer
 import com.example.wave.data.admin.KeystoreAdminKeys
 import com.example.wave.data.admin.PlacePublisher
@@ -120,18 +126,19 @@ class AppContainer(context: Context) {
     /** The places this phone is a saved admin for (CONTRACT §6), each with its own Keystore key, card and list. */
     val savedPlaces = SavedPlaces(File(context.filesDir, "admin"), keyFor = { KeystoreAdminKeys(context, it) })
 
-    /**
-     * Debug builds without a logged-in place keep this scratch list. Declared after [savedPlaces], which first moves
-     * an older version's list (the same file) to its place.
-     */
-    val scratchDraft = RegistryDraftStore(File(context.filesDir, "admin/draft.json"))
-
     /** The signal seen per access point this session: measurements, so shared by every place. */
     val signalTracker = SignalTracker()
 
+    private val placeServer = HttpPlaceServer(serverSettings::current)
+
     /** Publish from the phone: sign that place's list with its key and upload it (CONTRACT §4, §7). */
-    fun placePublisher(session: PlaceSession) =
-        PlacePublisher(session.enrollment, session.signer, HttpPlaceServer(serverSettings::current))
+    fun placePublisher(session: PlaceSession) = PlacePublisher(session.enrollment, session.signer, placeServer)
+
+    /**
+     * Sends a place's admin request to the WAVE server and installs the owner's ID card when it's ready. Installing
+     * this way never changes which place is logged in.
+     */
+    val adminCardDelivery = AdminCardDelivery(placeServer) { savedPlaces.install(it, switch = false) }
 
     /** Asks the server for its registry now (debug menu's Update registry button). */
     val registrySync: suspend () -> RegistrySync = { syncingRegistry.sync(force = true) }
@@ -169,6 +176,17 @@ class AppContainer(context: Context) {
 
     val exitPathChecker: ExitPathChecker =
         exitPathFetcher?.let { ServerExitPathChecker(it, registryRepository.state, asnsFor = combinedRegistry::asnsFor) } ?: FakeExitPathChecker(store)
+
+    /** Security Alerts: the user's notification choices, Android's permission state, and the notifier. */
+    val alertPrefs = AlertPreferences(prefs)
+    private val alertNotifier = AlertNotifier(context)
+    val notificationAccess = NotificationAccess(context)
+
+    /** Watches the connection while WAVE runs; in-app warnings always, notifications when allowed. */
+    val securityAlerts = SecurityAlertMonitor(scanRepository, alertPrefs, notificationAccess, alertNotifier, appScope)
+
+    /** Which screen a tapped notification opens. */
+    val alertNavigation = AlertNavigation()
 
     private companion object {
         const val KEY_FAKE_LOCATION = "fake_location_granted"

@@ -51,7 +51,7 @@ sealed interface QrJoinAdvice {
             val verified = named.filter { it.verdict == Verdict.VERIFIED }.maxByOrNull { it.signal }
             // A registry-verified access point is trusted over the code (the code may be out of date).
             val fakes = named.filter { it.verdict != Verdict.VERIFIED }
-                .mapNotNull { ap -> fakeReason(ap, codeSecurity)?.let { ap to it } }
+                .mapNotNull { ap -> fakeReasonFor(ap, codeSecurity)?.let { ap to it } }
             return when {
                 verified != null -> Connect(verified, pinBssid = verified.bssid.takeIf { fakes.isNotEmpty() })
                 fakes.isNotEmpty() -> fakes.maxBy { it.first.signal }.let { (ap, why) -> FakeNearby(ap, why) }
@@ -59,7 +59,14 @@ sealed interface QrJoinAdvice {
             }
         }
 
-        private fun fakeReason(ap: NetworkUi, codeSecurity: SecurityType?): FakeReason? = when {
+        /**
+         * Why [ap] looks like a fake copy of a same-name network secured with [expected] (null = unknown), or null.
+         * Shared with the Wi-Fi security alerts. A stronger signal or an unregistered BSSID alone never counts.
+         * Callers skip registry-Verified access points first.
+         */
+        fun fakeReason(ap: NetworkUi, expected: SecurityType?): FakeReason? = fakeReasonFor(ap, expected)
+
+        private fun fakeReasonFor(ap: NetworkUi, codeSecurity: SecurityType?): FakeReason? = when {
             ap.verdict == Verdict.WARNING -> FakeReason.REGISTRY
             codeSecurity != null && codeSecurity != SecurityType.OPEN && ap.security == SecurityType.OPEN -> FakeReason.OPEN_COPY
             codeSecurity == SecurityType.WPA3_PERSONAL && ap.security == SecurityType.WPA2_PERSONAL -> FakeReason.DOWNGRADE

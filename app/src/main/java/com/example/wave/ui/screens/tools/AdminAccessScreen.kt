@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,11 +47,40 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.wave.BuildConfig
 import com.example.wave.R
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import kotlinx.coroutines.delay
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.Lifecycle
+import com.example.wave.data.admin.CardDelivery
+import com.example.wave.ui.theme.BlueTint
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.imePadding
+import com.example.wave.ui.theme.Blue700
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.layout.ColumnScope
+import com.example.wave.ui.components.Wavey
+import com.example.wave.model.WaveyMood
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.style.TextAlign
 import com.example.wave.data.admin.AdminStatus
 import com.example.wave.data.admin.InstallResult
 import com.example.wave.data.admin.NoScreenLock
+import com.example.wave.data.admin.SavedPlace
+import com.example.wave.data.admin.SavedPlacesState
 import com.example.wave.di.AppContainer
 import com.example.wave.ui.components.PrimaryButton
 import com.example.wave.ui.components.SecondaryButton
@@ -77,8 +107,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
-import com.example.wave.data.admin.SavedPlace
-import com.example.wave.data.admin.SavedPlacesState
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -117,33 +145,20 @@ fun adminAction(block: () -> AdminMessage?): AdminMessage? = try {
     AdminMessage("Something went wrong on this phone. Try again.", true)
 }
 
-/** Manage registry opens only with a valid ID card (every way in); debug builds may skip it for testing. */
-fun canOpenManageRegistry(status: AdminStatus, debug: Boolean = BuildConfig.DEBUG): Boolean =
-    debug || status.adminLabel() != null
+/** Manage registry and the admin tools open only with a valid ID card (every way in, in every build). */
+fun canOpenManageRegistry(status: AdminStatus): Boolean = status.adminLabel() != null
+
+/** The admin tools page (Wi-Fi radar, Manage registry): approved place admins only. */
+fun adminToolsUnlocked(status: AdminStatus): Boolean = canOpenManageRegistry(status)
 
 /** "Admin · <place>" when this phone holds a valid ID card, else null. */
 fun AdminStatus.adminLabel(): String? =
     (this as? AdminStatus.Enrolled)?.takeIf { it.validity == CertResult.VALID }?.let { "Admin · ${it.cert.placeName}" }
 
-/** What the "Your places" screen can do. */
-data class AdminAccessActions(
-    val back: () -> Unit = {},
-    val select: (placeId: String) -> Unit = {},
-    val startAdding: () -> Unit = {},
-    val cancelAdding: () -> Unit = {},
-    val createRequest: (name: String, placeId: String) -> Unit = { _, _ -> },
-    val share: (String) -> Unit = {},
-    val copy: (String) -> Unit = {},
-    val scanCard: () -> Unit = {},
-    val pasteCard: () -> Unit = {},
-    val remove: (placeId: String) -> Unit = {},
-    val openRegistry: () -> Unit = {},
-)
-
 /**
- * The "Manage registry" gate: this phone's saved admin places (CONTRACT §6). Each place gets its own key, shares
- * its request, and takes the owner's ID card ([certText], when one was just scanned). Tapping a place logs in to
- * it. Only a place with a valid ID card opens Manage registry; debug builds also keep a bypass for testing.
+ * The admin gate: this phone's saved places (CONTRACT §6). Each place gets its own key, sends its request, and
+ * takes the owner's ID card ([certText], when one was just scanned). Tapping a place logs in to it. Only a place
+ * with a valid ID card opens the admin tools.
  */
 @Composable
 fun AdminAccessRoute(
@@ -155,6 +170,7 @@ fun AdminAccessRoute(
 ) {
     val places = container.savedPlaces
     val saved by places.state.collectAsStateWithLifecycle()
+    val status = saved.activeStatus()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf<AdminMessage?>(null) }
@@ -162,12 +178,44 @@ fun AdminAccessRoute(
     var adding by rememberSaveable { mutableStateOf(false) }
     // A scanned card installs once: rotating or coming back must not install it again and switch the login.
     var cardHandled by rememberSaveable(certText) { mutableStateOf(false) }
+    val delivery = container.adminCardDelivery
+    // Kept per request, so a switch never shows another place's delivery state.
+    val deliveryStates = remember { mutableStateMapOf<String, CardDelivery>() }
+    var checkNonce by remember { mutableStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     fun act(action: () -> AdminMessage?) {
         scope.launch { message = withContext(Dispatchers.IO) { adminAction(action) } }
     }
 
     LaunchedEffect(Unit) { places.refresh() }
+
+    // While the logged-in place's request waits and this page is on screen: ask the server now and every
+    // [CHECK_EVERY_MS]. An ID card that arrives is checked and installed (the page then shows the admin).
+    val waitingRequest = (status as? AdminStatus.Requested)?.request
+    LaunchedEffect(waitingRequest, checkNonce) {
+        if (waitingRequest == null) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = delivery.check(waitingRequest)
+                deliveryStates[waitingRequest] = now
+                if (now is CardDelivery.Arrived) {
+                    message = installMessage(now.result)
+                    break
+                }
+                if (now == CardDelivery.Declined || now == CardDelivery.NotSent) break
+                delay(CHECK_EVERY_MS)
+            }
+        }
+    }
+    val sendRequest: (String) -> Unit = { text ->
+        deliveryStates[text] = CardDelivery.Checking
+        scope.launch {
+            val result = delivery.send(text)
+            deliveryStates[text] = result
+            if (result == CardDelivery.Waiting) checkNonce++ // start checking for the ID card
+        }
+    }
     LaunchedEffect(certText) {
         if (!certText.isNullOrBlank() && !cardHandled) {
             cardHandled = true
@@ -177,113 +225,179 @@ fun AdminAccessRoute(
     }
 
     AdminAccessScreen(
-        places = placeRows(saved),
-        active = saved.activeStatus(),
-        // Read only on a switch: asking while a key is being made would block the screen.
-        request = remember(saved.activeId) { saved.activeId?.let { places.session(it)?.enrollment?.requestText() } },
-        adding = adding,
+        status = status,
         message = message,
         working = working,
-        showDebugBypass = BuildConfig.DEBUG,
-        actions = AdminAccessActions(
-            back = onBack,
-            select = { id -> act { places.select(id); null } },
-            startAdding = { message = null; adding = true },
-            cancelAdding = { message = null; adding = false },
-            createRequest = { name, place ->
-                working = true
-                message = null
-                scope.launch {
-                    val problem = withContext(Dispatchers.IO) { adminAction { places.add(name, place); null } }
-                    message = problem
-                    if (problem == null) adding = false
-                    working = false
+        onBack = onBack,
+        onCreateRequest = { name, place ->
+            working = true
+            message = null
+            scope.launch {
+                var created: String? = null
+                message = withContext(Dispatchers.IO) { adminAction { created = places.add(name, place); null } }
+                working = false
+                // Sent to the WAVE owner right away; sharing it by hand stays available on the next page.
+                created?.let {
+                    adding = false
+                    sendRequest(it)
                 }
-            },
-            share = { text ->
-                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-                context.startActivity(Intent.createChooser(send, "Send your request to the WAVE owner"))
-            },
-            copy = { text ->
-                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("WAVE request", text))
-                message = AdminMessage("Request copied.", isError = false)
-            },
-            scanCard = onScanCard,
-            pasteCard = {
-                val pasted = context.clipboardText()
-                if (pasted.isNullOrBlank()) {
-                    message = AdminMessage("Copy the ID card text first.", true)
-                } else {
-                    act { installMessage(places.install(pasted)) }
-                }
-            },
-            remove = { id -> act { places.remove(id); null } },
-            openRegistry = onContinue,
-        ),
+            }
+        },
+        onShare = { text ->
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+            context.startActivity(Intent.createChooser(send, "Send your request to the WAVE owner"))
+        },
+        onCopy = { text ->
+            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("WAVE request", text))
+            message = AdminMessage("Request copied.", isError = false)
+        },
+        onScanCard = onScanCard,
+        onPasteCard = {
+            val pasted = context.clipboardText()
+            if (pasted.isNullOrBlank()) {
+                message = AdminMessage("Copy the ID card text first.", true)
+            } else {
+                act { installMessage(places.install(pasted)) }
+            }
+        },
+        delivery = waitingRequest?.let { deliveryStates[it] } ?: CardDelivery.Checking,
+        onSend = sendRequest,
+        onCheckNow = { checkNonce++ },
+        onStartOver = { saved.activeId?.let { id -> act { places.remove(id); null } } },
+        onContinue = onContinue,
+        places = placeRows(saved),
+        adding = adding,
+        // Read only on a switch: asking while a key is being made would block the screen.
+        request = remember(saved.activeId) { saved.activeId?.let { places.session(it)?.enrollment?.requestText() } },
+        onSelect = { id -> act { places.select(id); null } },
+        onStartAdding = { message = null; adding = true },
+        onCancelAdding = { message = null; adding = false },
     )
 }
+
+/** How often the page asks the server for the ID card while it's open. */
+private const val CHECK_EVERY_MS = 15_000L
 
 private fun Context.clipboardText(): String? =
     getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
 
 @Composable
 fun AdminAccessScreen(
-    places: List<PlaceRow>,
-    /** The logged-in place's status (NotStarted when none is). */
-    active: AdminStatus,
-    /** The logged-in place's request text, kept after its card is installed (for renewals). */
-    request: String?,
-    adding: Boolean,
+    status: AdminStatus,
     message: AdminMessage?,
-    actions: AdminAccessActions,
+    onBack: () -> Unit,
+    onCreateRequest: (name: String, placeId: String) -> Unit,
+    onShare: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onScanCard: () -> Unit,
+    onPasteCard: () -> Unit,
+    onStartOver: () -> Unit,
+    onContinue: () -> Unit,
     modifier: Modifier = Modifier,
     working: Boolean = false,
-    showDebugBypass: Boolean = false,
+    /** Where the request stands on the WAVE server (automatic delivery). */
+    delivery: CardDelivery = CardDelivery.Checking,
+    onSend: (String) -> Unit = {},
+    onCheckNow: () -> Unit = {},
+    /** The places saved on this phone; empty on a phone that has none yet. */
+    places: List<PlaceRow> = emptyList(),
+    adding: Boolean = false,
+    /** The logged-in place's request text, kept after its card is installed (for renewals). */
+    request: String? = null,
+    onSelect: (placeId: String) -> Unit = {},
+    onStartAdding: () -> Unit = {},
+    onCancelAdding: () -> Unit = {},
 ) {
-    var confirmRemove by remember { mutableStateOf<String?>(null) }
-    val current = places.firstOrNull { it.loggedIn }
-    val showForm = places.isEmpty() || adding
-    Column(modifier.fillMaxSize()) {
-        WaveTopBar(title = null, onBack = actions.back)
-        WaveCard(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(start = Spacing.gutter, end = Spacing.gutter, bottom = Spacing.l),
-        ) {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
-                if (showForm) {
-                    NewPlaceContent(first = places.isEmpty(), working, actions)
-                } else {
-                    Title("Your places")
-                    PlaceList(places, actions.select)
-                    SecondaryButton("Add a place", onClick = actions.startAdding)
-                    when (active) {
-                        AdminStatus.NotStarted -> Body("Tap a place to log in.")
-                        is AdminStatus.Requested -> RequestedContent(active, actions)
-                        is AdminStatus.Enrolled -> EnrolledContent(active, request, actions)
-                    }
-                }
+    var confirmStartOver by remember { mutableStateOf(false) }
+    val showForm = adding || (places.isEmpty() && status == AdminStatus.NotStarted)
+    val shown = if (showForm) AdminStatus.NotStarted else status
+    // The page keeps its full size (measured without the keyboard). When the keyboard opens, only the visible area
+    // shrinks (imePadding; WAVE draws edge-to-edge, so Android doesn't do this for us) and the page scrolls: the
+    // focused field is scrolled into view and the card never gets smaller.
+    BoxWithConstraints(modifier.fillMaxSize()) {
+    val pageHeight = maxHeight
+    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxWidth().height(pageHeight)) {
+        val topTitle = when {
+            shown !is AdminStatus.Requested -> null
+            delivery == CardDelivery.Declined -> "Request declined"
+            delivery == CardDelivery.Waiting -> "Waiting for approval"
+            else -> "Send your request"
+        }
+        WaveTopBar(title = topTitle, onBack = onBack)
+        AdminPanel {
+            val footer: @Composable ColumnScope.() -> Unit = {
                 if (message != null) MessageLine(message)
-                if (!showForm) {
-                    PrimaryButton("Open Manage registry", onClick = actions.openRegistry, enabled = current?.ready == true)
-                    if (current != null) {
-                        WaveTextButton("Remove this place", onClick = { confirmRemove = current.placeId }, color = Danger)
+                if (adding) SecondaryButton("Cancel", onClick = onCancelAdding)
+                if (shown != AdminStatus.NotStarted) {
+                    val label = if (shown is AdminStatus.Requested) "Cancel request" else "Remove this place"
+                    DangerButton(label, onClick = { confirmStartOver = true })
+                }
+            }
+            if (!showForm && places.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                    PlaceList(places, onSelect)
+                    SecondaryButton("Add a place", onClick = onStartAdding)
+                }
+            }
+            when (shown) {
+                AdminStatus.NotStarted ->
+                    if (showForm) {
+                        NotStartedContent(places.isEmpty(), working, onCreateRequest, footer)
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                            Body("Tap a place to log in.")
+                            footer()
+                        }
+                    }
+                is AdminStatus.Requested -> {
+                    // Wavey takes what's left, up to 128dp (never under 72dp), so the page fits without scrolling.
+                    val panelHeight = LocalAdminPanelHeight.current
+                    val density = LocalDensity.current
+                    var waveySize by remember { mutableStateOf(128.dp) }
+                    Column(
+                        Modifier.fillMaxWidth().onSizeChanged { size ->
+                            if (panelHeight == Dp.Unspecified) return@onSizeChanged
+                            val rest = with(density) { size.height.toDp() } - waveySize
+                            val fit = (panelHeight - rest).coerceIn(72.dp, 128.dp)
+                            if ((fit - waveySize).value !in -1f..1f) waveySize = fit
+                        },
+                        verticalArrangement = Arrangement.spacedBy(Spacing.m),
+                    ) {
+                        RequestedContent(shown, delivery, onSend, onCheckNow, onShare, onCopy, onScanCard, onPasteCard, waveySize)
+                        footer()
                     }
                 }
-                if (showDebugBypass && !adding && current?.ready != true) {
-                    WaveTextButton("Continue without ID card (debug)", onClick = actions.openRegistry, color = Slate600)
+                is AdminStatus.Enrolled -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                        EnrolledContent(shown, onContinue, request, onShare, onScanCard, onPasteCard)
+                    }
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Spacing.xs), content = footer)
                 }
             }
         }
     }
-    confirmRemove?.let { placeId ->
+    }
+    }
+    if (confirmStartOver) {
+        val requested = status is AdminStatus.Requested
+        val placeId = places.firstOrNull { it.loggedIn }?.placeId ?: "this place"
         AlertDialog(
-            onDismissRequest = { confirmRemove = null },
-            title = { Text("Remove $placeId from this phone?") },
-            text = { Text("This deletes its key, ID card and access point list from this phone. Its published list stays on the server.") },
-            confirmButton = { WaveTextButton("Remove", onClick = { confirmRemove = null; actions.remove(placeId) }, color = Danger) },
-            dismissButton = { WaveTextButton("Cancel", onClick = { confirmRemove = null }) },
+            onDismissRequest = { confirmStartOver = false },
+            title = { Text(if (requested) "Cancel your request?" else "Remove $placeId from this phone?") },
+            text = {
+                Text(
+                    if (requested) {
+                        "This deletes your request, the key this phone made for it and its list. An ID card made for it won't work, so you'll need to send a new request."
+                    } else {
+                        "This deletes its key, ID card and access point list from this phone. Its published list stays on the server."
+                    },
+                )
+            },
+            confirmButton = {
+                WaveTextButton(if (requested) "Cancel request" else "Remove", onClick = { confirmStartOver = false; onStartOver() }, color = Danger)
+            },
+            dismissButton = { WaveTextButton(if (requested) "Keep it" else "Cancel", onClick = { confirmStartOver = false }) },
         )
     }
 }
@@ -300,66 +414,310 @@ private fun Title(text: String) = Text(
 private fun Body(text: String) = Text(text, style = MaterialTheme.typography.bodyLarge, color = Slate600)
 
 @Composable
-private fun NewPlaceContent(first: Boolean, working: Boolean, actions: AdminAccessActions) {
+private fun ColumnScope.NotStartedContent(
+    first: Boolean,
+    working: Boolean,
+    onCreateRequest: (String, String) -> Unit,
+    footer: @Composable ColumnScope.() -> Unit,
+) {
     var name by rememberSaveable { mutableStateOf("") }
     var place by rememberSaveable { mutableStateOf("") }
     val problem = AdminRequest.problem(name, place)
-    Title(if (first) "Become a place admin" else "Add a place")
-    Body("Ask the WAVE owner for an admin ID card. Your phone makes a key for this place; it never leaves this phone.")
+    // Layout from the mockup: mascot on top, centered heading and text, labelled fields with icons.
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Wavey(WaveyMood.NORMAL, size = 150.dp)
+        Spacer(Modifier.height(Spacing.xs))
+        Text(
+            if (first) "Become a place admin" else "Add a place",
+            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
+            color = Navy900,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() },
+        )
+        Spacer(Modifier.height(Spacing.s))
+        Text(
+            "Ask the WAVE owner for an admin ID card. Your phone creates its own key, and the key never leaves your phone.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = Slate600,
+            textAlign = TextAlign.Center,
+        )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    FieldLabel("Your name")
     OutlinedTextField(
         value = name,
         onValueChange = { name = it },
-        label = { Text("Your name") },
+        placeholder = { Text("Enter your name") },
+        leadingIcon = { Icon(painterResource(R.drawable.ic_person), contentDescription = null) },
         singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        shape = RoundedCornerShape(12.dp),
+        colors = fieldColors(),
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Your name" },
     )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    FieldLabel("Place ID")
     OutlinedTextField(
         value = place,
         onValueChange = { place = it.trim().lowercase() },
-        label = { Text("Place ID (e.g. batstateu)") },
+        placeholder = { Text("e.g. batstateu") },
+        leadingIcon = { Icon(painterResource(R.drawable.ic_store), contentDescription = null) },
         singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        shape = RoundedCornerShape(12.dp),
+        colors = fieldColors(),
         isError = place.isNotEmpty() && problem?.startsWith("Place") == true,
         supportingText = { if (name.isNotEmpty() && place.isNotEmpty() && problem != null) Text(problem) },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Place ID" },
     )
-    PrimaryButton("Create request", onClick = { actions.createRequest(name, place) }, enabled = problem == null, loading = working)
-    if (!first) SecondaryButton("Cancel", onClick = actions.cancelAdding)
-}
-
-@Composable
-private fun RequestedContent(status: AdminStatus.Requested, actions: AdminAccessActions) {
-    Title("Send your request")
-    Body("Send this to the WAVE owner. They'll send back an ID card QR for ${status.placeId}. It only works on this phone.")
-    SelectionContainer {
-        Text(
-            status.request,
-            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            color = Navy900,
-            maxLines = 4,
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(NeutralBg, RoundedCornerShape(12.dp))
-                .padding(Spacing.m),
-        )
     }
-    CardActions(status.request, actions)
-}
-
-/** Send the request, then bring the ID card back. */
-@Composable
-private fun CardActions(request: String?, actions: AdminAccessActions) {
-    if (request != null) {
-        PrimaryButton("Share request", onClick = { actions.share(request) })
-        SecondaryButton("Copy request", onClick = { actions.copy(request) })
     }
-    Spacer(Modifier.height(Spacing.s))
-    Body("Got the ID card?")
-    PrimaryButton("Scan ID card", onClick = actions.scanCard, icon = R.drawable.ic_grid)
-    SecondaryButton("Paste ID card text", onClick = actions.pasteCard)
+    HowItWorks()
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+        PrimaryButton("Create request", onClick = { onCreateRequest(name, place) }, enabled = problem == null, loading = working)
+        footer()
+    }
+}
+
+/** The three steps to becoming a place admin, so the request isn't a mystery (fills the panel's middle). */
+@Composable
+private fun HowItWorks() {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(PanelTile, RoundedCornerShape(16.dp))
+            .padding(Spacing.m),
+        verticalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        Text("How it works", style = MaterialTheme.typography.titleSmall, color = Navy900, modifier = Modifier.semantics { heading() })
+        StepRow(1, "Create a request", "WAVE makes a key that stays on this phone.")
+        StepRow(2, "Send it to the WAVE owner", "They check that you manage this place.")
+        StepRow(3, "Scan your ID card", "Admin tools unlock once it's installed.")
+    }
 }
 
 @Composable
-private fun EnrolledContent(status: AdminStatus.Enrolled, request: String?, actions: AdminAccessActions) {
+private fun StepRow(number: Int, title: String, body: String) {
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(28.dp).background(Blue700, CircleShape), contentAlignment = Alignment.Center) {
+            Text("$number", style = MaterialTheme.typography.labelLarge, color = Color.White)
+        }
+        Spacer(Modifier.width(Spacing.m))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold), color = Navy900)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = Slate600)
+        }
+    }
+}
+
+@Composable
+private fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = Color.White,
+    unfocusedContainerColor = Color.White,
+    errorContainerColor = Color.White,
+)
+
+@Composable
+private fun FieldLabel(text: String) =
+    Text(text, style = MaterialTheme.typography.titleSmall, color = Navy900)
+
+/**
+ * A request waiting for the owner. The request goes to the WAVE server and the ID card comes back by itself
+ * ([delivery]); sharing the request and scanning or pasting the ID card stay available as the manual way.
+ */
+@Composable
+private fun ColumnScope.RequestedContent(
+    status: AdminStatus.Requested,
+    delivery: CardDelivery,
+    onSend: (String) -> Unit,
+    onCheckNow: () -> Unit,
+    onShare: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onScanCard: () -> Unit,
+    onPasteCard: () -> Unit,
+    waveySize: Dp = 128.dp,
+) {
+    var showCode by rememberSaveable { mutableStateOf(false) }
+    val sent = delivery == CardDelivery.Waiting
+    val declined = delivery == CardDelivery.Declined
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        // Plain Wavey while waiting (no clock badge); UNCOMFORTABLE when declined. The title is in the top bar.
+        Wavey(if (declined) WaveyMood.UNCOMFORTABLE else WaveyMood.NORMAL, size = waveySize)
+        Spacer(Modifier.height(Spacing.s))
+        ProgressTracker(current = if (sent || declined) 2 else 1)
+    }
+    // What was requested, in words instead of the code.
+    Column(
+        Modifier.fillMaxWidth().background(PanelTile, RoundedCornerShape(16.dp)).padding(Spacing.m),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+    ) {
+        SummaryRow(R.drawable.ic_person, "Name", status.adminName)
+        SummaryRow(R.drawable.ic_store, "Place ID", status.placeId)
+    }
+    StepCard(1, "Send it to the WAVE owner", sendHelp(delivery)) {
+        when (delivery) {
+            CardDelivery.Waiting -> {
+                DoneLine("Sent to the WAVE owner")
+                WaveTextButton("Check now", onClick = onCheckNow, modifier = Modifier.align(Alignment.CenterHorizontally))
+            }
+            CardDelivery.Checking -> PrimaryButton("Checking…", onClick = {}, loading = true, enabled = false)
+            CardDelivery.Declined -> Unit
+            else -> PrimaryButton(
+                if (delivery is CardDelivery.Unreachable) "Try again" else "Send to WAVE owner",
+                onClick = { onSend(status.request) },
+                icon = R.drawable.ic_open_in_new,
+            )
+        }
+        // The manual way: any chat app, like before.
+        Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            WaveTextButton("Share another way", onClick = { onShare(status.request) })
+            WaveTextButton(if (showCode) "Hide code" else "Show code", onClick = { showCode = !showCode })
+        }
+        if (showCode) {
+            SelectionContainer {
+                Text(
+                    status.request,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = Navy900,
+                    modifier = Modifier.fillMaxWidth().background(BlueTint, RoundedCornerShape(12.dp)).padding(Spacing.m),
+                )
+            }
+            WaveTextButton("Copy request", onClick = { onCopy(status.request) }, modifier = Modifier.align(Alignment.CenterHorizontally))
+        }
+    }
+    StepCard(2, "Install your ID card", "WAVE installs it by itself once the owner approves. Got it as a QR or text instead?") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            WaveTextButton("Scan ID card", onClick = onScanCard)
+            WaveTextButton("Paste text", onClick = onPasteCard)
+        }
+    }
+}
+
+private fun sendHelp(delivery: CardDelivery): String = when (delivery) {
+    CardDelivery.Waiting -> "The owner approves it on their computer. WAVE checks for your ID card while this page is open."
+    CardDelivery.Declined -> "The WAVE owner declined this request. Cancel it below to make a new one, or ask the owner why."
+    is CardDelivery.Unreachable -> delivery.why
+    else -> "Send it to the WAVE owner through the WAVE server. They approve it on their computer."
+}
+
+/** Cancel / remove: a soft light-red card with red text. Clearly tappable, never the main action. */
+@Composable
+private fun DangerButton(text: String, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(18.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(shape)
+            .background(DangerBg, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = Spacing.m, vertical = Spacing.s),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, style = MaterialTheme.typography.labelLarge, color = Danger)
+    }
+}
+
+/** A finished step: green check + text (never color alone). */
+@Composable
+private fun DoneLine(text: String) {
+    Row(
+        Modifier.fillMaxWidth().background(VerifiedBg, RoundedCornerShape(12.dp)).padding(horizontal = Spacing.m, vertical = Spacing.s),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(R.drawable.ic_check), contentDescription = null, tint = VerifiedFg, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(Spacing.s))
+        Text(text, style = MaterialTheme.typography.titleSmall, color = VerifiedFg)
+    }
+}
+
+/** Send request → Owner approves → ID card installed. Steps before [current] are done (check), [current] is bold. */
+@Composable
+private fun ProgressTracker(current: Int) {
+    val steps = listOf("Send request", "Owner approves", "ID card installed")
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {
+            contentDescription = "Step $current of 3: ${steps[current - 1]}"
+        },
+        verticalAlignment = Alignment.Top,
+    ) {
+        steps.forEachIndexed { i, label ->
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                val done = i + 1 < current
+                val now = i + 1 == current
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    // Connector halves: left to the previous step, right to the next (blue once reached).
+                    Row(Modifier.fillMaxWidth()) {
+                        Box(Modifier.weight(1f).height(2.dp).background(if (i == 0) Color.Transparent else if (done || now) Blue700 else PanelTile))
+                        Box(Modifier.weight(1f).height(2.dp).background(if (i == steps.lastIndex) Color.Transparent else if (done) Blue700 else PanelTile))
+                    }
+                Box(
+                    Modifier
+                        .size(28.dp)
+                        .background(if (done || now) Blue700 else Color.White, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (done) {
+                        Icon(painterResource(R.drawable.ic_check), contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    } else {
+                        Text("${i + 1}", style = MaterialTheme.typography.labelMedium, color = if (now) Color.White else Slate600)
+                    }
+                }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = if (now) FontWeight.ExtraBold else FontWeight.Normal),
+                    color = if (done || now) Navy900 else Slate600,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SummaryRow(@DrawableRes icon: Int, label: String, value: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(icon), contentDescription = null, tint = Blue700, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(Spacing.s))
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = Slate600, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.titleSmall, color = Navy900)
+    }
+}
+
+/** One numbered step on the sky panel: number, title, one line of help, then its actions. */
+@Composable
+private fun StepCard(number: Int, title: String, body: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().background(PanelTile, RoundedCornerShape(18.dp)).padding(Spacing.m),
+        verticalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(26.dp).background(Blue700, CircleShape), contentAlignment = Alignment.Center) {
+                Text("$number", style = MaterialTheme.typography.labelMedium, color = Color.White)
+            }
+            Spacer(Modifier.width(Spacing.s))
+            Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = Navy900,
+                modifier = Modifier.semantics { heading() })
+        }
+        Text(body, style = MaterialTheme.typography.bodyMedium, color = Slate600)
+        content()
+    }
+}
+
+@Composable
+private fun EnrolledContent(
+    status: AdminStatus.Enrolled,
+    onContinue: () -> Unit,
+    request: String?,
+    onShare: (String) -> Unit,
+    onScanCard: () -> Unit,
+    onPasteCard: () -> Unit,
+) {
     val cert = status.cert
     val valid = status.validity == CertResult.VALID
     StatusBadge(
@@ -376,12 +734,14 @@ private fun EnrolledContent(status: AdminStatus.Enrolled, request: String?, acti
             else -> "${cert.placeName} (${cert.placeId}). ID card valid until ${DATE.format(cert.expiresAt)}."
         },
     )
-    if (!valid) {
-        CardActions(request, actions)
-    } else if (request != null) {
-        Body("To renew this card, send the same request to the WAVE owner again.")
-        SecondaryButton("Share request", onClick = { actions.share(request) })
-        SecondaryButton("Copy request", onClick = { actions.copy(request) })
+    if (valid) {
+        PrimaryButton("Open admin tools", onClick = onContinue)
+        if (request != null) WaveTextButton("Share request again (to renew)", onClick = { onShare(request) })
+    } else {
+        // The same request gets this place a new card, without a new key.
+        if (request != null) PrimaryButton("Share request", onClick = { onShare(request) })
+        SecondaryButton("Scan ID card", onClick = onScanCard)
+        SecondaryButton("Paste ID card text", onClick = onPasteCard)
     }
 }
 
@@ -429,28 +789,27 @@ private val previewCert = AdminCertificate(
 )
 private val previewRequest = AdminStatus.Requested("Ana Cruz", "batstateu", "WAVEREQ:1:eyJhZG1pbl9rZXlfYWxnIjoiRVMyNTYiLCJhZG1pbl9uYW1lIjoiQW5hIENydXoiLCJwbGFjZV9pZCI6ImJhdHN0YXRldSJ9")
 
-/** [active] is the logged-in place's status; a second, ready place sits below it. */
 @Composable
-private fun Preview(
-    active: AdminStatus,
-    message: AdminMessage? = null,
-    adding: Boolean = false,
-    onePlaceSaved: Boolean = active != AdminStatus.NotStarted,
-) = WAVETheme {
-    val other = SavedPlace("universe2", AdminStatus.Enrolled(previewCert.copy(placeName = "Universe 2"), CertResult.VALID))
-    val places = buildList {
-        if (active != AdminStatus.NotStarted) add(SavedPlace("batstateu", active))
-        if (onePlaceSaved) add(other)
+private fun Preview(status: AdminStatus, message: AdminMessage? = null) = WAVETheme {
+    WaveBackground {
+        AdminAccessScreen(status, message, {}, { _, _ -> }, {}, {}, {}, {}, {}, {})
     }
+}
+
+@Preview(showSystemUi = true, name = "Your places", heightDp = 1200)
+@Composable
+private fun PlacesPreview() = WAVETheme {
+    val ready = AdminStatus.Enrolled(previewCert, CertResult.VALID)
+    val places = listOf(SavedPlace("batstateu", ready), SavedPlace("universe2", previewRequest.copy(placeId = "universe2")))
     WaveBackground {
         AdminAccessScreen(
-            placeRows(SavedPlacesState(places, "batstateu")), active, previewRequest.request, adding, message,
-            AdminAccessActions(), showDebugBypass = true,
+            ready, null, {}, { _, _ -> }, {}, {}, {}, {}, {}, {},
+            places = placeRows(SavedPlacesState(places, "batstateu")),
         )
     }
 }
 
-@Preview(showSystemUi = true, name = "No places")
+@Preview(showSystemUi = true, name = "Not started")
 @Composable
 private fun NotStartedPreview() = Preview(AdminStatus.NotStarted)
 
@@ -458,30 +817,18 @@ private fun NotStartedPreview() = Preview(AdminStatus.NotStarted)
 @Composable
 private fun NoScreenLockPreview() = Preview(AdminStatus.NotStarted, NO_SCREEN_LOCK)
 
-@Preview(showSystemUi = true, name = "Adding a place")
-@Composable
-private fun AddingPreview() = Preview(previewRequest, adding = true)
-
-@Preview(showSystemUi = true, name = "No place logged in")
-@Composable
-private fun LoggedOutPreview() = Preview(AdminStatus.NotStarted, onePlaceSaved = true)
-
-@Preview(showSystemUi = true, name = "Waiting for ID card", heightDp = 1200)
+@Preview(showSystemUi = true, name = "Requested")
 @Composable
 private fun RequestedPreview() = Preview(previewRequest)
 
-@Preview(showSystemUi = true, name = "Card for a different place", heightDp = 1200)
+@Preview(showSystemUi = true, name = "Requested - card for another phone")
 @Composable
-private fun WrongPlacePreview() = Preview(previewRequest, installMessage(InstallResult.WRONG_PLACE))
+private fun OtherPhonePreview() = Preview(previewRequest, installMessage(InstallResult.NOT_THIS_PHONE))
 
-@Preview(showSystemUi = true, name = "Ready (verified)", heightDp = 1200)
+@Preview(showSystemUi = true, name = "Enrolled (verified)")
 @Composable
 private fun EnrolledPreview() = Preview(AdminStatus.Enrolled(previewCert, CertResult.VALID), installMessage(InstallResult.INSTALLED))
 
-@Preview(showSystemUi = true, name = "Expired", heightDp = 1200)
+@Preview(showSystemUi = true, name = "Expired")
 @Composable
 private fun ExpiredPreview() = Preview(AdminStatus.Enrolled(previewCert, CertResult.EXPIRED))
-
-@Preview(showSystemUi = true, name = "Not valid yet", heightDp = 1200)
-@Composable
-private fun NotYetValidPreview() = Preview(AdminStatus.Enrolled(previewCert, CertResult.NOT_YET_VALID))

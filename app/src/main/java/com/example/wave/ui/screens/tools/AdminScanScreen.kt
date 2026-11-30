@@ -24,7 +24,6 @@ import com.example.wave.R
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.admin.RegistryDraft
 import com.example.wave.data.admin.RegistryDraftStore
-import com.example.wave.BuildConfig
 import com.example.wave.data.admin.SignalTracker
 import com.example.wave.data.fake.FakeFixtures
 import com.example.wave.data.registryOrNull
@@ -143,7 +142,7 @@ fun AdminScanRoute(
 ) {
     val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
     val session = saved.activeId?.let { container.savedPlaces.session(it) }
-    val list = adminListFor(session, container.scratchDraft, BuildConfig.DEBUG)
+    val list = session?.draft
     val vm = waveViewModel(key = "adminscan-$bssid-${System.identityHashCode(list)}") {
         AdminScanViewModel(
             container.scanRepository,
@@ -154,7 +153,7 @@ fun AdminScanRoute(
         )
     }
     val state by vm.state.collectAsStateWithLifecycle()
-    val label = placeHeader(saved.activeStatus()) ?: NO_PLACE_DEBUG_HEADER.takeIf { list != null }
+    val label = placeHeader(saved.activeStatus())
     val shown = (state as? AdminScanUiState.Loaded)?.copy(placeLabel = label) ?: state
     AdminScanScreen(shown, onBack, onApprove = vm::approve, onBlock = vm::block, onOpenNetwork = onOpenNetwork, onViewDetails = onViewDetails)
 }

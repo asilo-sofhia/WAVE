@@ -1,8 +1,6 @@
 package com.example.wave.ui.screens.tools
 
 import com.example.wave.data.admin.AdminStatus
-import com.example.wave.data.admin.PlaceSession
-import com.example.wave.data.admin.RegistryDraftStore
 import com.example.wave.data.admin.SavedPlacesState
 import com.example.wave.verify.CertResult
 
@@ -12,7 +10,6 @@ import com.example.wave.verify.CertResult
 data class PlaceRow(val placeId: String, val title: String, val statusText: String, val ready: Boolean, val loggedIn: Boolean)
 
 const val NO_PLACE_REASON = "Log in to a place first (Manage registry)."
-const val NO_PLACE_DEBUG_HEADER = "No place logged in (debug scratch list)"
 
 private fun validityText(validity: CertResult) = when (validity) {
     CertResult.VALID -> "Ready"
@@ -46,7 +43,3 @@ fun placeHeader(status: AdminStatus?): String? = when (status) {
         if (status.validity == CertResult.VALID) "Admin · ${status.cert.placeName}"
         else "${status.cert.placeName} · ${validityText(status.validity)}"
 }
-
-/** The list Approve and Block write to: the logged-in place's; without one only debug builds get the scratch list. */
-fun adminListFor(session: PlaceSession?, scratch: RegistryDraftStore, debug: Boolean): RegistryDraftStore? =
-    session?.draft ?: scratch.takeIf { debug }

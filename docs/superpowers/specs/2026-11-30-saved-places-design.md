@@ -2,6 +2,15 @@
 
 **Status:** approach 1 chosen by the user (2026-11-30). Design awaiting approval. Nothing is built yet.
 
+## Changes after merging main (2026-11-30)
+Main added admin requests through the server, an admin tools page and an admin intro, and removed the debug bypass.
+Where it differs from the text below, this section wins:
+- Wi-Fi radar and the admin tools open only for a place with a valid ID card, so a waiting place can't build its list yet.
+- There is no debug bypass and no scratch list.
+- Admin tools have "Switch or add a place" and "Remove this place".
+- A card that arrives from the server installs on its place without changing which place is logged in.
+- An older build's setup is not carried over if another place already uses the old key.
+
 ## Why
 One admin phone must be able to "log in" to different places, for example **Admin: Sofhia, Place: universe2**,
 and later Royale Hotel or Pearl Residence. Each place has its own key and its own access points.

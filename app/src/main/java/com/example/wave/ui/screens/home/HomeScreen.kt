@@ -1,9 +1,7 @@
 package com.example.wave.ui.screens.home
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,27 +11,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -70,19 +60,20 @@ import com.example.wave.ui.components.drawSparkle
 import com.example.wave.ui.components.style
 import com.example.wave.ui.navigation.Tab
 import com.example.wave.ui.screens.waveViewModel
-import com.example.wave.ui.theme.BrandIcon
 import com.example.wave.ui.theme.Danger
 import com.example.wave.ui.theme.Navy900
 import com.example.wave.ui.theme.Slate600
 import com.example.wave.ui.theme.Spacing
 import com.example.wave.ui.theme.WAVETheme
-import com.example.wave.ui.theme.WaveShapes
-import java.time.LocalTime
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.distinctUntilChanged
+import com.example.wave.domain.SecurityAlert
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -99,7 +90,8 @@ sealed interface HomeCheck {
     }
 }
 
-data class HomeUiState(val ssid: String?, val check: HomeCheck) {
+/** [caution]: a security alert applies to the current connection (suspicious access point nearby, or a switch). */
+data class HomeUiState(val ssid: String?, val check: HomeCheck, val caution: Boolean = false) {
     val mood: WaveyMood
         get() = when (check) {
             HomeCheck.NotChecked, HomeCheck.NotOnWifi -> WaveyMood.NORMAL
@@ -115,19 +107,30 @@ data class HomeUiState(val ssid: String?, val check: HomeCheck) {
 class HomeViewModel(
     private val repo: ScanRepository,
     private val exitPath: ExitPathChecker,
+    alerts: StateFlow<List<SecurityAlert>> = MutableStateFlow(emptyList()),
 ) : ViewModel() {
     private val check = MutableStateFlow<HomeCheck>(HomeCheck.NotChecked)
     private var job: Job? = null
 
-    val state: StateFlow<HomeUiState> = combine(repo.connection, check) { connection, check ->
+    val state: StateFlow<HomeUiState> = combine(repo.connection, check, alerts) { connection, check, alerts ->
         val shown = when {
             check == HomeCheck.Checking -> check
             connection == null -> HomeCheck.NotOnWifi
             check is HomeCheck.Checked && check.network.bssid != connection.bssid -> HomeCheck.NotChecked
             else -> check
         }
-        HomeUiState(ssid = connection?.ssid, check = shown)
+        HomeUiState(ssid = connection?.ssid, check = shown, caution = connection != null && alerts.isNotEmpty())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeUiState(repo.connection.value?.ssid, HomeCheck.NotChecked))
+
+    init {
+        // Android switched the connection to another access point after a check: check the new one right away,
+        // so Home shows its real status instead of an outdated result.
+        viewModelScope.launch {
+            repo.connection.map { it?.bssid }.distinctUntilChanged().drop(1).collect { bssid ->
+                if (bssid != null && check.value is HomeCheck.Checked) onCheckWifi()
+            }
+        }
+    }
 
     fun onCheckWifi() {
         job?.cancel()
@@ -155,7 +158,7 @@ fun HomeRoute(
     onOpenTab: (Tab) -> Unit,
     onDisconnectNow: (List<WarningReason>) -> Unit,
 ) {
-    val vm = waveViewModel { HomeViewModel(container.scanRepository, container.exitPathChecker) }
+    val vm = waveViewModel { HomeViewModel(container.scanRepository, container.exitPathChecker, container.securityAlerts.active) }
     val state by vm.state.collectAsStateWithLifecycle()
     HomeScreen(
         state = state,
@@ -183,22 +186,22 @@ fun HomeScreen(
             .fillMaxSize()
             .padding(start = 16.dp, end = 16.dp, bottom = Spacing.m),
     ) {
-        HomeHeader(Modifier.padding(top = Spacing.s, bottom = Spacing.l))
+        HomeHeader(Modifier.padding(top = Spacing.s, bottom = Spacing.m))
         // The hero takes the rest of the page; Wavey grows into it.
         HomeHero(state, onCheckWifi, onDisconnectNow, Modifier.weight(1f))
     }
 }
 
-/** Logo tile + time-of-day greeting. No name, bell or settings: there are no accounts or settings screen. */
+/** Logo tile + a plain welcome. No name, bell or settings: there are no accounts or settings screen. */
 @Composable
 private fun HomeHeader(modifier: Modifier = Modifier) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         LogoTile(size = 56.dp)
         Spacer(Modifier.width(Spacing.l))
         Column {
-            Text(greeting(), style = MaterialTheme.typography.bodyLarge, color = Slate600)
+            Text("Welcome back!", style = MaterialTheme.typography.bodyLarge, color = Slate600)
             Text(
-                "Stay secure on Wi-Fi",
+                "Let's check your connection.",
                 style = MaterialTheme.typography.headlineSmall.copy(fontSize = 20.sp, lineHeight = 26.sp),
                 color = Navy900,
                 modifier = Modifier.semantics { heading() },
@@ -208,44 +211,37 @@ private fun HomeHeader(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun greeting(): String {
-    if (LocalInspectionMode.current) return "Good morning!"
-    val hour = remember { LocalTime.now().hour }
-    return when {
-        hour < 12 -> "Good morning!"
-        hour < 18 -> "Good afternoon!"
-        else -> "Good evening!"
-    }
-}
-
-@Composable
 private fun HomeHero(state: HomeUiState, onCheckWifi: () -> Unit, onDisconnectNow: () -> Unit, modifier: Modifier = Modifier) {
     HeroCard(modifier.fillMaxWidth()) {
-        // Stage (mockup): name chip + speech bubble at the top left, Wi-Fi waves at the top right, then a big
-        // Wavey centred on the pedestal right under the bubble. Wavey takes all the height left, so there's
-        // no empty band above it.
+        // Card heading, top left: who Wavey is.
+        Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
+            Text(
+                "Wavey",
+                style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp, lineHeight = 26.sp, fontWeight = FontWeight.ExtraBold),
+                color = Navy900,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text("Your Wi-Fi assistant", style = MaterialTheme.typography.bodyMedium, color = Slate600)
+        }
+        // Stage: the speech bubble, then Wavey on the pedestal. They stay together at the bottom of the stage;
+        // the bubble's tail points at Wavey's fin. The art has transparent margins, so Wavey may be nearly as
+        // wide as the card. 96dp keeps room for a two-line bubble (checking, results), so Wavey keeps one size
+        // in every state and the bubble never reaches the heading.
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             HeroBackdrop(Modifier.matchParentSize())
-            Box(Modifier.align(Alignment.TopStart)) { WaveyChip() }
-            // Bubble, Wi-Fi waves and Wavey stay together at the bottom of the stage (on the pedestal); any extra
-            // height goes above them, under the chip. The image has transparent margins, so Wavey may be as wide
-            // as the card. 150dp leaves room for the chip and the bubble.
-            val waveySize = minOf(maxWidth * 1.05f, maxHeight - 150.dp).coerceAtLeast(120.dp)
-            val wavesEndPadding = maxWidth * 0.03f
+            val waveySize = minOf(maxWidth * 0.95f, maxHeight - 96.dp).coerceAtLeast(120.dp)
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                // Pushed down into the empty top margin of Wavey's image, so its tail sits just above the fin.
-                Box(Modifier.fillMaxWidth().offset(y = waveySize * 0.08f)) {
-                    val (title, body) = bubbleText(state)
-                    SpeechBubble(
-                        title = title,
-                        body = body,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .fillMaxWidth(0.62f)
-                            .semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                    WifiWaves(Modifier.align(Alignment.BottomEnd).padding(end = wavesEndPadding).size(112.dp))
-                }
+                val (title, body) = bubbleText(state)
+                SpeechBubble(
+                    title = title,
+                    body = body,
+                    modifier = Modifier
+                        .align(Alignment.Start)
+                        // Tucked into the empty top margin of Wavey's image, so the tail sits just above the fin.
+                        .offset(y = waveySize * 0.1f)
+                        .fillMaxWidth(0.6f)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                )
                 Wavey(
                     mood = state.mood,
                     size = waveySize, // the art blinks by itself
@@ -253,9 +249,9 @@ private fun HomeHero(state: HomeUiState, onCheckWifi: () -> Unit, onDisconnectNo
                 )
             }
         }
-        // Clear gap between the pedestal and the cards.
+        // Gap between the pedestal and the cards.
         Row(
-            Modifier.fillMaxWidth().padding(top = Spacing.l),
+            Modifier.fillMaxWidth().padding(top = Spacing.m),
             horizontalArrangement = Arrangement.spacedBy(Spacing.m),
         ) {
             StatusCard(
@@ -274,7 +270,7 @@ private fun HomeHero(state: HomeUiState, onCheckWifi: () -> Unit, onDisconnectNo
                 large = true,
             )
         }
-        Spacer(Modifier.height(Spacing.l))
+        Spacer(Modifier.height(Spacing.m))
         if (state.unsafe) {
             PrimaryButton("Disconnect now", onClick = onDisconnectNow, icon = R.drawable.ic_warning, containerColor = Danger)
         } else {
@@ -297,30 +293,6 @@ private fun HomeHero(state: HomeUiState, onCheckWifi: () -> Unit, onDisconnectNo
 }
 
 private val CheckWifiGradient = Brush.verticalGradient(listOf(Color(0xFF1A72CC), Color(0xFF0A4AA0)))
-
-/** "Wavey" name tag with the little two-drop mark, as in the mockup. */
-@Composable
-private fun WaveyChip() {
-    Row(
-        Modifier
-            .shadow(6.dp, WaveShapes.pill, spotColor = Color(0x553B82C4))
-            .background(Color.White, WaveShapes.pill)
-            .padding(horizontal = 14.dp, vertical = 6.dp)
-            .clearAndSetSemantics {},
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("Wavey", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = Navy900)
-        Spacer(Modifier.width(6.dp))
-        Canvas(Modifier.size(width = 16.dp, height = 14.dp)) {
-            rotate(35f, pivot = Offset(size.width * 0.32f, size.height * 0.3f)) {
-                drawOval(BrandIcon, topLeft = Offset(0f, size.height * 0.08f), size = Size(size.width * 0.62f, size.height * 0.42f))
-            }
-            rotate(35f, pivot = Offset(size.width * 0.7f, size.height * 0.72f)) {
-                drawOval(BrandIcon, topLeft = Offset(size.width * 0.42f, size.height * 0.52f), size = Size(size.width * 0.56f, size.height * 0.4f))
-            }
-        }
-    }
-}
 
 /** Pedestal disc under Wavey, sparkles and the soft highlight wave at the top of the card. */
 @Composable
@@ -362,23 +334,8 @@ private fun HeroBackdrop(modifier: Modifier) {
     }
 }
 
-/** Three glowing Wi-Fi waves opening up and to the right (mockup), drawn beside the speech bubble. */
-@Composable
-private fun WifiWaves(modifier: Modifier) {
-    Canvas(modifier.clearAndSetSemantics {}) {
-        val centre = Offset(size.width * 0.12f, size.height * 0.92f)
-        listOf(34.dp, 58.dp, 82.dp).forEach { r ->
-            val radius = r.toPx()
-            val topLeft = Offset(centre.x - radius, centre.y - radius)
-            val arcSize = Size(radius * 2, radius * 2)
-            drawArc(Color(0x6633C8FF), -80f, 62f, useCenter = false, topLeft = topLeft, size = arcSize, style = Stroke(width = 14.dp.toPx(), cap = StrokeCap.Round))
-            drawArc(Color.White.copy(alpha = 0.92f), -80f, 62f, useCenter = false, topLeft = topLeft, size = arcSize, style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round))
-        }
-    }
-}
-
-private fun bubbleText(state: HomeUiState): Pair<String, String> = when (val c = state.check) {
-    HomeCheck.NotChecked -> "I'm ready to scan!" to "Let's check your Wi-Fi."
+private fun bubbleText(state: HomeUiState): Pair<String, String?> = when (val c = state.check) {
+    HomeCheck.NotChecked -> "I'm ready to scan!" to null
     HomeCheck.Checking -> "Checking…" to "Looking this network up in the registry."
     HomeCheck.NotOnWifi -> "You're not on Wi-Fi" to "Check nearby networks before you join one."
     is HomeCheck.Checked -> when {
@@ -399,7 +356,12 @@ private fun healthStyle(state: HomeUiState): StatusStyle? = when (val c = state.
 
 private fun healthLabel(state: HomeUiState): String = healthStyle(state)?.label ?: "Not checked"
 
-private fun hintText(state: HomeUiState): String = when (val c = state.check) {
+/** A security alert outranks the routine line (but not "unsafe", which is already the strongest warning). */
+private fun hintText(state: HomeUiState): String =
+    if (state.caution && !state.unsafe) "Caution: WAVE spotted a security alert for this Wi-Fi. Review it in Monitor."
+    else routineHint(state)
+
+private fun routineHint(state: HomeUiState): String = when (val c = state.check) {
     HomeCheck.NotChecked -> "Your network has not been checked yet."
     HomeCheck.Checking -> "This takes a few seconds."
     HomeCheck.NotOnWifi -> "Connect to Wi-Fi to check it."

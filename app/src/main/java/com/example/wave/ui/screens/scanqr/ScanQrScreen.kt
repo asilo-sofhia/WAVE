@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -46,6 +45,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -78,9 +78,7 @@ import com.example.wave.R
 import com.example.wave.data.fake.FakeFixtures
 import com.example.wave.di.AppContainer
 import com.example.wave.model.WaveyMood
-import com.example.wave.ui.components.TopBarAction
 import com.example.wave.ui.components.WaveBackground
-import com.example.wave.ui.components.WaveTextButton
 import com.example.wave.ui.components.WaveTopBar
 import com.example.wave.ui.components.Wavey
 import com.example.wave.ui.components.drawSparkle
@@ -100,7 +98,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Demo mode (debug menu) keeps the old shortcut: tap the viewfinder to "scan" a sample code.
  */
 @Composable
-fun ScanQrRoute(container: AppContainer, onScanned: (payload: String) -> Unit, onBack: () -> Unit) {
+fun ScanQrRoute(
+    container: AppContainer,
+    onScanned: (payload: String) -> Unit,
+    /** Kept for the nav graph; Scan QR is a main tab, so its header has no back button (system back still works). */
+    @Suppress("UNUSED_PARAMETER") onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
@@ -114,7 +117,6 @@ fun ScanQrRoute(container: AppContainer, onScanned: (payload: String) -> Unit, o
     var torchOn by rememberSaveable { mutableStateOf(false) }
     var torchAvailable by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    var showHelp by rememberSaveable { mutableStateOf(false) }
 
     // Camera frames arrive many times a second: hand over only the first code, once.
     val delivered = remember { AtomicBoolean(false) }
@@ -170,8 +172,6 @@ fun ScanQrRoute(container: AppContainer, onScanned: (payload: String) -> Unit, o
             demoSample != null -> { { deliver(demoSample) } }
             else -> null
         },
-        onHelp = { showHelp = true },
-        onBack = onBack,
         onGallery = { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
         flashlightEnabled = cameraOn && torchAvailable,
         message = message,
@@ -194,19 +194,6 @@ fun ScanQrRoute(container: AppContainer, onScanned: (payload: String) -> Unit, o
             null
         },
     )
-    if (showHelp) {
-        AlertDialog(
-            onDismissRequest = { showHelp = false },
-            confirmButton = { WaveTextButton("Got it", onClick = { showHelp = false }) },
-            title = { Text("Signed Wi-Fi QR codes") },
-            text = {
-                Text(
-                    "Official BatStateU Wi-Fi QR codes carry a digital signature. WAVE checks that signature, " +
-                        "so it can tell if someone printed a fake code or edited a real one.",
-                )
-            },
-        )
-    }
 }
 
 // ---- Screen (layout follows docs/mockups/4 - Scan Screen.png; one page, never scrolls) ----
@@ -217,8 +204,6 @@ fun ScanQrScreen(
     onToggleFlashlight: () -> Unit,
     /** Viewfinder tap (turn on the camera, or the demo sample). Null = not tappable. */
     onScan: (() -> Unit)?,
-    onHelp: () -> Unit,
-    onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onGallery: () -> Unit = { onScan?.invoke() },
     flashlightEnabled: Boolean = true,
@@ -232,26 +217,25 @@ fun ScanQrScreen(
     Box(modifier.fillMaxSize()) {
         ScanBackdrop(Modifier.fillMaxSize())
         Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-            WaveTopBar(
-                title = "Scan Wi-Fi QR",
-                onBack = onBack,
-                actions = { TopBarAction(R.drawable.ic_help_outline, "What is a signed QR code?", onHelp, tint = BrandIcon) },
-            )
-            // Everything below the header is one group, centered in the space left above the nav bar.
-            // The frame is sized to whatever height remains after the fixed text and buttons, so the page never scrolls.
+            // Main tab header, like Nearby Networks and Connection Monitor: WAVE logo tile + centered title.
+            WaveTopBar(title = "Scan Wi-Fi QR")
+            // Everything below the header is one group, placed a little above centre in the space left above the
+            // nav bar. The square frame is ~96% of the content width (~315dp on a 360dp phone, at most 360dp on wide
+            // ones) and shrinks if the height left after the fixed text and buttons is smaller, so the page never scrolls.
             BoxWithConstraints(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = Spacing.l),
-                contentAlignment = Alignment.Center,
+                contentAlignment = BiasAlignment(0f, -0.4f),
             ) {
-                val fixedBelow = 176.dp // gap + title + subtitle + gap + buttons + bottom gap
-                // Frame is ~1.27:1 like the mockup; Wavey peeks over it (peek height = 0.29 x frame width).
-                val frameW = minOf(maxWidth, 320.dp, (maxHeight - fixedBelow) / 1.08f)
-                val frameH = frameW / 1.27f
-                val wavey = frameW * 0.58f
+                val fixedBelow = 170.dp // gap + title + subtitle + gap + buttons + bottom gap
+                // Square frame; Wavey (half the frame's width) peeks over it: peek height = a quarter of the frame.
+                val frame = minOf(maxWidth * 0.96f, 360.dp, (maxHeight - fixedBelow) / 1.25f)
+                val wavey = frame * 0.5f
                 val peek = wavey * 0.5f
+                val frameW = frame
+                val frameH = frame
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.size(width = frameW, height = peek + frameH)) {
                         Canvas(Modifier.fillMaxSize()) {
@@ -263,14 +247,16 @@ fun ScanQrScreen(
                         }
                         Wavey(WaveyMood.QR_PEEK, size = wavey, animate = false, modifier = Modifier.align(Alignment.TopCenter))
                         Viewfinder(onScan, camera, viewfinderHint, Modifier.align(Alignment.BottomCenter).size(frameW, frameH))
+                        // Paws rest on the frame's white rim (7dp), so they never cover the camera picture.
+                        val pawH = wavey * 0.16f
                         Paws(
                             Modifier
                                 .align(Alignment.TopCenter)
-                                .offset(y = peek - wavey * 0.08f)
-                                .size(width = wavey * 0.92f, height = wavey * 0.16f),
+                                .offset(y = peek + 6.dp - pawH)
+                                .size(width = wavey * 0.92f, height = pawH),
                         )
                     }
-                    Spacer(Modifier.height(Spacing.l))
+                    Spacer(Modifier.height(Spacing.m))
                     Text(
                         "Scan a Wi-Fi QR code",
                         style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp, fontWeight = FontWeight.ExtraBold),
@@ -286,7 +272,7 @@ fun ScanQrScreen(
                             .padding(horizontal = Spacing.s)
                             .semantics { liveRegion = LiveRegionMode.Polite },
                     )
-                    Spacer(Modifier.height(Spacing.l))
+                    Spacer(Modifier.height(Spacing.m))
                     Row(horizontalArrangement = Arrangement.spacedBy(Spacing.l)) {
                         ToolButton(
                             icon = if (flashlightOn) R.drawable.ic_flash else R.drawable.ic_flash_outline,
@@ -486,13 +472,13 @@ private fun ToolButton(
 @Preview(showSystemUi = true, name = "Idle")
 @Composable
 private fun ScanQrPreview() = WAVETheme {
-    WaveBackground { ScanQrScreen(false, {}, {}, {}, {}) }
+    WaveBackground { ScanQrScreen(false, {}, {}) }
 }
 
 @Preview(showSystemUi = true, name = "Flashlight on")
 @Composable
 private fun ScanQrFlashPreview() = WAVETheme {
-    WaveBackground { ScanQrScreen(true, {}, {}, {}, {}) }
+    WaveBackground { ScanQrScreen(true, {}, {}) }
 }
 
 @Preview(showSystemUi = true, name = "Camera off + message")
@@ -500,7 +486,7 @@ private fun ScanQrFlashPreview() = WAVETheme {
 private fun ScanQrNoCameraPreview() = WAVETheme {
     WaveBackground {
         ScanQrScreen(
-            false, {}, {}, {}, {},
+            false, {}, {},
             flashlightEnabled = false,
             message = "No QR code found in that picture. Try a sharper, closer photo.",
             viewfinderHint = "Tap to turn on the camera",

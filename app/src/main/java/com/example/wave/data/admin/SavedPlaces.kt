@@ -90,9 +90,9 @@ class SavedPlaces(
 
     /**
      * Installs an ID card on the saved place whose key AND place id it names, and logs in to it.
-     * A refused card changes nothing.
+     * A refused card changes nothing. [switch] false (a card that arrived by itself) keeps the current login.
      */
-    fun install(certText: String): InstallResult = synchronized(lock) {
+    fun install(certText: String, switch: Boolean = true): InstallResult = synchronized(lock) {
         if (entries.isEmpty()) return InstallResult.NO_KEY
         val (result, cert) = AdminCert.verify(certText, rootKeys, clock())
         if (cert == null) {
@@ -111,7 +111,9 @@ class SavedPlaces(
         if (sameKey.isEmpty()) return InstallResult.NOT_THIS_PHONE
         val target = sameKey.firstOrNull { it.session.placeId == cert.placeId } ?: return InstallResult.WRONG_PLACE
         val outcome = target.session.enrollment.install(certText)
-        if (outcome == InstallResult.INSTALLED) logIn(cert.placeId)
+        if (outcome == InstallResult.INSTALLED) {
+            if (switch) logIn(cert.placeId) else publish()
+        }
         outcome
     }
 
@@ -200,6 +202,8 @@ class SavedPlaces(
             val oldDraft = File(dir, DRAFT_FILE)
             val saved = readMarker(placeId)
             if (saved == null) {
+                // Another place already uses the old key: two places must never share one.
+                if (oldKeyTaken()) return
                 folder.deleteRecursively()
                 folder.mkdirs()
                 oldEnrolment.copyTo(File(folder, ENROLMENT_FILE), overwrite = true)
@@ -215,6 +219,9 @@ class SavedPlaces(
         } catch (e: Exception) { // storage or Keystore trouble: keep the old files and try again next start
         }
     }
+
+    private fun oldKeyTaken(): Boolean =
+        dir.resolve("places").listFiles().orEmpty().any { readMarker(it.name)?.first == LEGACY_ALIAS }
 
     /** (key alias, order), or null when the marker is missing or damaged. */
     private fun readMarker(placeId: String): Pair<String, Int>? = try {

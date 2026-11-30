@@ -160,6 +160,21 @@ class SavedPlacesTest {
         assertEquals(0, keys.getValue(SavedPlaces.aliasFor("b")).signed)
     }
 
+    @Test fun aDeliveredCardInstallsWithoutSwitching() {
+        val p = two()
+        assertEquals(InstallResult.INSTALLED, p.install(card("a"), switch = false))
+        assertEquals("b", p.state.value.activeId)
+        assertTrue(p.state.value.places[0].status is AdminStatus.Enrolled)
+    }
+
+    @Test fun anOlderBuildsSetupNeverSharesTheOldKey() {
+        oldSetup("universe2")
+        places()
+        oldSetup("royale-hotel") // an older build made another request with the same key
+        assertEquals(listOf("universe2"), ids(places()))
+        assertTrue(oldEnrolment.exists())
+    }
+
     // ---- Carrying over the single setup of older versions ----
 
     private val oldEnrolment get() = File(dir, "enrolment.json")

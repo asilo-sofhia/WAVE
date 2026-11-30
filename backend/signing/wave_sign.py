@@ -682,6 +682,16 @@ def verify_cert(text: str, root_keys: dict[str, Ed25519PublicKey], at: dt.dateti
 
 PACKAGE_FIELDS = ("place_id", "registry_b64url", "signature_b64url", "cert")
 
+OWNER_DOMAIN = b"WAVE-OWNER-v1\n"
+OWNER_SCHEME = "WAVE-Owner"
+
+
+def owner_token(root_key_id: str, root_key: Ed25519PrivateKey, now: dt.datetime) -> str:
+    """Owner sign-in for the server's admin-request list (CONTRACT §4): `WAVE-Owner <key_id>.<unix s>.<sig>`,
+    where sig is the root key's Ed25519 signature over "WAVE-OWNER-v1\n" + "<key_id>.<unix s>"."""
+    claim = f"{root_key_id}.{int(now.timestamp())}"
+    return f"{OWNER_SCHEME} {claim}.{b64u_encode(root_key.sign(OWNER_DOMAIN + claim.encode('ascii')))}"
+
 
 def sign_place_registry(registry_bytes: bytes, admin_key: ec.EllipticCurvePrivateKey, cert_text: str) -> dict:
     """Sign a place registry with an admin's P-256 key and bundle it with the certificate (CONTRACT §7).
@@ -1124,6 +1134,84 @@ def _cmd_test_vectors(a):
           f"{len(vectors['cert_cases'])} certificate cases, {len(vectors['package_cases'])} package cases")
 
 
+# ---------------------------------------------------------------------------
+# Admin requests on the server (CONTRACT §4): the owner lists, approves or declines them from this laptop.
+# The root key never leaves the laptop; only the signed sign-in and the finished ID card are sent.
+# ---------------------------------------------------------------------------
+def _server_call(server: str, method: str, path: str, token: str | None = None, body: dict | None = None) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+
+    url = server.rstrip("/") + path
+    if not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
+        raise WaveError("the server address must start with https:// (http:// only for 127.0.0.1 / localhost)")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", token)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8") or "{}")
+        except ValueError:
+            return e.code, {}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise WaveError(f"couldn't reach the server ({exc})") from exc
+
+
+def _pending(server: str, root_id: str, root_key: Ed25519PrivateKey) -> list[dict]:
+    status, answer = _server_call(server, "GET", "/v1/admin-requests",
+                                  token=owner_token(root_id, root_key, dt.datetime.now(dt.timezone.utc)))
+    if status != 200:
+        raise WaveError(f"the server said {answer.get('result', status)} (is this the root key the server trusts?)")
+    return answer.get("requests", [])
+
+
+def _cmd_pending_requests(a):
+    root_id, root_key = load_private_key(Path(a.key))
+    pending = _pending(a.server, root_id, root_key)
+    if not pending:
+        print("No requests waiting.")
+        return
+    print(f"{len(pending)} request(s) waiting:\n")
+    for r in pending:
+        print(f"  {r['request_id']}  {r['admin_name']}  place: {r['place_id']}  received {r['received_at']}")
+    print("\nApprove one:  python signing/wave_sign.py approve-request --server <url> --key <root.pem> "
+          "--request-id <id> --place-name \"<place name>\"")
+
+
+def _cmd_approve_request(a):
+    root_id, root_key = load_private_key(Path(a.key))
+    match = [r for r in _pending(a.server, root_id, root_key) if r["request_id"] == a.request_id]
+    if not match:
+        raise WaveError(f"no waiting request {a.request_id} (run pending-requests to see the list)")
+    try:
+        request = parse_admin_request(match[0]["request"])
+        cert = certify_admin(request, request["place_id"], a.place_name, a.days, root_id, root_key)
+    except ValueError as exc:
+        raise WaveError(str(exc)) from exc
+    status, answer = _server_call(a.server, "POST", f"/v1/admin-requests/{a.request_id}/cert", body={"cert": cert})
+    if status != 200:
+        raise WaveError(f"the server refused the ID card: {answer.get('result', status)}")
+    _, info = verify_cert(cert, {root_id: root_key.public_key()}, at=dt.datetime.now(dt.timezone.utc))
+    print(f"Approved {info['admin_name']} for {info['place_name']} ({info['place_id']}) until {info['expires_at']}.")
+    print("Their phone installs the ID card the next time they open WAVE's admin page.")
+
+
+def _cmd_reject_request(a):
+    root_id, root_key = load_private_key(Path(a.key))
+    status, answer = _server_call(a.server, "POST", f"/v1/admin-requests/{a.request_id}/reject",
+                                  token=owner_token(root_id, root_key, dt.datetime.now(dt.timezone.utc)))
+    if status != 200:
+        raise WaveError(f"the server said {answer.get('result', status)}")
+    print(f"Declined request {a.request_id}.")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="WAVE offline signing tool", formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1180,6 +1268,25 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--key", required=True, help="keys/<root-key-id>.private.pem")
     s.add_argument("--png", help="write the certificate as a QR image here")
     s.set_defaults(func=_cmd_certify_admin)
+
+    s = sub.add_parser("pending-requests", help="list admin requests waiting on the server")
+    s.add_argument("--server", required=True, help="e.g. https://wave.example.org")
+    s.add_argument("--key", required=True, help="keys/<root-key-id>.private.pem (signs the sign-in only)")
+    s.set_defaults(func=_cmd_pending_requests)
+
+    s = sub.add_parser("approve-request", help="root-sign a waiting request and send the ID card to the admin's phone")
+    s.add_argument("--server", required=True)
+    s.add_argument("--key", required=True, help="keys/<root-key-id>.private.pem")
+    s.add_argument("--request-id", required=True, help="from pending-requests")
+    s.add_argument("--place-name", required=True, help="e.g. 'Batangas State University'")
+    s.add_argument("--days", type=int, default=365)
+    s.set_defaults(func=_cmd_approve_request)
+
+    s = sub.add_parser("reject-request", help="decline a waiting admin request")
+    s.add_argument("--server", required=True)
+    s.add_argument("--key", required=True)
+    s.add_argument("--request-id", required=True)
+    s.set_defaults(func=_cmd_reject_request)
 
     s = sub.add_parser("verify-cert", help="check an admin certificate (WAVECERT:1:... or @file)")
     s.add_argument("cert")

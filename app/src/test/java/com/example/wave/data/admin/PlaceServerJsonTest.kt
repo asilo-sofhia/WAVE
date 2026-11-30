@@ -31,4 +31,18 @@ class PlaceServerJsonTest {
             assertThrows(junk, Exception::class.java) { PlaceServerJson.answer(junk) }
         }
     }
+
+    /** `GET /v1/admin-requests/{id}` answers (CONTRACT §4 "Admin requests"). */
+    @Test
+    fun adminRequestState() {
+        assertEquals(AdminRequestState.Pending, PlaceServerJson.requestState("""{"status":"PENDING"}"""))
+        assertEquals(AdminRequestState.Rejected, PlaceServerJson.requestState("""{"status":"REJECTED"}"""))
+        assertEquals(
+            AdminRequestState.Certified("WAVECERT:1:x.y"),
+            PlaceServerJson.requestState("""{"status":"CERTIFIED","cert":"WAVECERT:1:x.y"}"""),
+        )
+        for (junk in listOf("""{"status":"CERTIFIED"}""", """{"status":"WHAT"}""", "[]", "")) {
+            assertThrows(junk, Exception::class.java) { PlaceServerJson.requestState(junk) }
+        }
+    }
 }

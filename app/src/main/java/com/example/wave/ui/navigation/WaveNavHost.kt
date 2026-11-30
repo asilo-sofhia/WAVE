@@ -1,5 +1,15 @@
 package com.example.wave.ui.navigation
 
+import com.example.wave.ui.screens.tools.activeStatus
+import com.example.wave.ui.screens.tools.adminToolsUnlocked
+import com.example.wave.ui.screens.tools.AdminIntroScreen
+
+import androidx.compose.runtime.LaunchedEffect
+
+import androidx.compose.runtime.getValue
+
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -22,7 +32,8 @@ import com.example.wave.ui.screens.splash.SplashRoute
 import com.example.wave.ui.screens.tools.AdminAccessRoute
 import com.example.wave.ui.screens.tools.AdminScanRoute
 import com.example.wave.ui.screens.tools.AdminTab
-import com.example.wave.ui.screens.tools.NetworkToolsScreen
+import com.example.wave.ui.screens.tools.AdminToolsRoute
+import com.example.wave.ui.screens.tools.SecurityAlertsRoute
 import com.example.wave.ui.screens.tools.RadarRoute
 import com.example.wave.ui.screens.tools.SurveyRoute
 import com.example.wave.verify.AdminCert
@@ -74,13 +85,43 @@ fun WaveNavHost(
             )
         }
         composable(Routes.NETWORK_TOOLS) {
-            NetworkToolsScreen(
+            // Admin tools: only for approved place admins. Anyone else first sees what admin access is for (or,
+            // with a request already made, goes straight back to the registration).
+            val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+            val admin = saved.activeStatus()
+            if (!adminToolsUnlocked(admin)) {
+                LaunchedEffect(Unit) {
+                    val next = if (saved.places.isEmpty()) Routes.ADMIN_INTRO else Routes.adminAccess()
+                    nav.navigate(next) { popUpTo(Routes.NETWORK_TOOLS) { inclusive = true } }
+                }
+                return@composable
+            }
+            AdminToolsRoute(
+                container = container,
                 onBack = { nav.popBackStack() },
                 onOpenRadar = { nav.navigate(Routes.RADAR) },
-                onManageRegistry = { nav.navigate(Routes.adminAccess()) },
+                onManageRegistry = { nav.navigate(Routes.survey()) },
+                // The places page replaces the tools, so no screen of the previous place stays underneath.
+                onSwitchPlace = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.NETWORK_TOOLS) { inclusive = true } } },
             )
         }
+        composable(Routes.ADMIN_INTRO) {
+            AdminIntroScreen(
+                onBack = { nav.popBackStack() },
+                // The intro is replaced by the registration, so Back from it returns to Networks.
+                onContinue = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.ADMIN_INTRO) { inclusive = true } } },
+            )
+        }
+        composable(Routes.SECURITY_ALERTS) {
+            SecurityAlertsRoute(container = container, onOpenNetwork = { nav.navigate(Routes.detail(it)) })
+        }
         composable(Routes.RADAR) {
+            val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+            val admin = saved.activeStatus()
+            if (!adminToolsUnlocked(admin)) {
+                LaunchedEffect(Unit) { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.RADAR) { inclusive = true } } }
+                return@composable
+            }
             RadarRoute(
                 container = container,
                 onBack = { nav.popBackStack() },
@@ -108,9 +149,10 @@ fun WaveNavHost(
                 container = container,
                 certText = entry.arguments?.getString(Routes.ARG_CERT),
                 onBack = { nav.popBackStack() },
-                // The access page is replaced by Manage registry, so Back from it returns to Network tools.
+                // Approved (or the debug skip): the registration page is replaced by the admin tools, so Back from
+                // them returns to Networks.
                 onContinue = {
-                    nav.navigate(Routes.survey()) { popUpTo(Routes.NETWORK_TOOLS) }
+                    nav.navigate(Routes.NETWORK_TOOLS) { popUpTo(Routes.ADMIN_ACCESS) { inclusive = true } }
                 },
                 onScanCard = { nav.navigate(Routes.SCAN_QR) },
             )

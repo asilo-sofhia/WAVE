@@ -21,15 +21,14 @@ class AdminAccessLogicTest {
         "0123456789abcdef", "wave-test", "WAVE Test", "Test Admin", "", Instant.EPOCH, Instant.EPOCH.plusSeconds(60), "r",
     )
 
-    /** Every way into Manage registry (the gate, Admin Scan's "View details") needs a valid ID card in release builds. */
+    /** Every way into Manage registry (the gate, Admin Scan's "View details") needs a valid ID card, in every build. */
     @Test
-    fun manageRegistryNeedsAValidCardInRelease() {
-        assertFalse(canOpenManageRegistry(AdminStatus.NotStarted, debug = false))
-        assertFalse(canOpenManageRegistry(AdminStatus.Requested("a", "b", "c"), debug = false))
-        assertFalse(canOpenManageRegistry(AdminStatus.Enrolled(cert, CertResult.EXPIRED), debug = false))
-        assertFalse(canOpenManageRegistry(AdminStatus.Enrolled(cert, CertResult.NOT_YET_VALID), debug = false))
-        assertTrue(canOpenManageRegistry(AdminStatus.Enrolled(cert, CertResult.VALID), debug = false))
-        assertTrue(canOpenManageRegistry(AdminStatus.NotStarted, debug = true))
+    fun manageRegistryNeedsAValidCard() {
+        assertFalse(canOpenManageRegistry(AdminStatus.NotStarted))
+        assertFalse(canOpenManageRegistry(AdminStatus.Requested("a", "b", "c")))
+        assertFalse(canOpenManageRegistry(AdminStatus.Enrolled(cert, CertResult.EXPIRED)))
+        assertFalse(canOpenManageRegistry(AdminStatus.Enrolled(cert, CertResult.NOT_YET_VALID)))
+        assertTrue(canOpenManageRegistry(AdminStatus.Enrolled(cert, CertResult.VALID)))
     }
 
     /** Key or storage failures become a message on the card, never a crash. */

@@ -48,4 +48,16 @@ class AdminRequestTest {
         assertThrows(IllegalArgumentException::class.java) { AdminRequest.make("", "batstateu", spki) }
         assertThrows(IllegalArgumentException::class.java) { AdminRequest.make("Ana", "Bad", spki) }
     }
+
+    /** Same id as backend server/admin_requests.py request_id_for, for a request made by wave_sign.py (CONTRACT §4). */
+    @Test
+    fun requestIdMatchesTheServer() {
+        val fromPython = "WAVEREQ:1:eyJhZG1pbl9rZXlfYWxnIjoiRVMyNTYiLCJhZG1pbl9uYW1lIjoiQW5hIENydXoiLCJhZG1pbl9wdWJsaWNfa2V5IjoiTUZrd0V3WUhLb1pJemowQ0FRWUlLb1pJemowREFRY0RRZ0FFLTFBNGp5bEpqUXFUclNYc1REUURlNTA4dzh5a2VINjJfdHEtS3pBRDZzaWZkMlhLbldLSTV2OXpUMXpRanpwWkljOVVzaHV6bUxVS3dOSlhmNkIwY2ciLCJwbGFjZV9pZCI6ImJhdHN0YXRldSJ9"
+        assertEquals("140983b6c2cb674ec9f2d6e7fb9432a3", AdminRequest.requestId(fromPython))
+        // Our own requests get a 32-hex id too, and the same key always gives the same id.
+        val mine = AdminRequest.make("Ana", "batstateu", spki)
+        assertEquals(AdminRequest.requestId(mine), AdminRequest.requestId(AdminRequest.make("Someone else", "other", spki)))
+        assertTrue(Regex("^[0-9a-f]{32}$").matches(AdminRequest.requestId(mine)))
+        assertThrows(IllegalArgumentException::class.java) { AdminRequest.requestId("hello") }
+    }
 }

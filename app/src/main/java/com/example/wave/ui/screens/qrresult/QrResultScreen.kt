@@ -35,6 +35,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -103,6 +104,8 @@ import com.example.wave.ui.theme.WAVETheme
 import com.example.wave.ui.theme.WarningBg
 import com.example.wave.ui.theme.WarningFg
 import com.example.wave.ui.theme.WaveShapes
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -128,7 +131,15 @@ sealed interface JoinStatus {
     data object AlreadySaved : JoinStatus
     data object AlreadyConnected : JoinStatus
     data object Cancelled : JoinStatus
-    data object Suggested : JoinStatus
+
+    /**
+     * WAVE suggested the network; Android joins it by itself. [needsApproval]: the user still has to allow WAVE
+     * when Android asks. [slow]: still not connected after a while (e.g. the phone is staying on another Wi-Fi).
+     */
+    data class Suggested(val needsApproval: Boolean, val slow: Boolean = false) : JoinStatus
+
+    /** The phone joined the code's network after Connect. */
+    data object Connected : JoinStatus
     data class Failed(val message: String) : JoinStatus
 }
 
@@ -159,7 +170,42 @@ class QrResultViewModel(
             _state.value = QrResultUiState.Done(verifier.verify(payload))
             checkNearby()
         }
+        // After Connect, Android joins on its own: show it here as soon as the phone is on the code's network.
+        viewModelScope.launch {
+            scans.connection.collect { connected ->
+                val done = _state.value as? QrResultUiState.Done ?: return@collect
+                val ssid = done.verification.let { it.credentials?.ssid ?: it.network?.ssid }
+                val waiting = done.join is JoinStatus.Suggested || done.join == JoinStatus.Saved
+                if (waiting && ssid != null && connected?.ssid == ssid) setJoin(JoinStatus.Connected)
+            }
+        }
     }
+
+    /** Suggestion added: wait for Android to join, and say so if it takes long. */
+    fun suggested(needsApproval: Boolean) {
+        setJoin(JoinStatus.Suggested(needsApproval))
+        slowTimer?.cancel()
+        slowTimer = viewModelScope.launch {
+            delay(SLOW_JOIN_MS)
+            _state.update { s ->
+                val d = s as? QrResultUiState.Done
+                val j = d?.join as? JoinStatus.Suggested
+                if (d != null && j != null) d.copy(join = j.copy(slow = true)) else s
+            }
+        }
+    }
+
+    /** The user came back (e.g. from Android's approval prompt): drop the "allow it" hint once WAVE is allowed. */
+    fun approvalChanged(approved: Boolean) {
+        if (!approved) return
+        _state.update { s ->
+            val d = s as? QrResultUiState.Done
+            val j = d?.join as? JoinStatus.Suggested
+            if (d != null && j != null && j.needsApproval) d.copy(join = j.copy(needsApproval = false)) else s
+        }
+    }
+
+    private var slowTimer: Job? = null
 
     /** Scan for the code's network (also "Scan again"). */
     fun checkNearby() {
@@ -191,6 +237,9 @@ class QrResultViewModel(
         _state.update { (it as? QrResultUiState.Done)?.copy(nearby = check) ?: it }
 }
 
+/** How long Android may take to join a suggested network before the screen offers Wi-Fi settings. */
+private const val SLOW_JOIN_MS = 20_000L
+
 // ---- Route ----
 
 @Composable
@@ -220,6 +269,11 @@ fun QrResultRoute(
         )
     }
 
+    // The user answered Android's approval pop-up or notification (reported on Android 12+).
+    LaunchedEffect(joiner) {
+        joiner?.approved?.collect(vm::approvalChanged)
+    }
+
     QrResultScreen(
         state = state,
         onBack = onBack,
@@ -241,9 +295,7 @@ fun QrResultRoute(
                     } catch (_: ActivityNotFoundException) {
                         vm.setJoin(JoinStatus.Failed("This phone can't add networks from apps. Use Wi-Fi settings."))
                     }
-                    is WifiJoiner.Prepared.Suggested -> vm.setJoin(
-                        if (prepared.ok) JoinStatus.Suggested else JoinStatus.Failed("Android didn't accept the network."),
-                    )
+                    is WifiJoiner.Prepared.Suggested -> vm.suggested(prepared.needsApproval)
                     is WifiJoiner.Prepared.Unsupported -> vm.setJoin(JoinStatus.Failed(prepared.reason))
                 }
             }
@@ -635,7 +687,12 @@ private fun JoinStatusLine(ssid: String, join: JoinStatus) {
         JoinStatus.AlreadySaved -> "$ssid is already saved on this phone. Open Wi-Fi settings to connect."
         JoinStatus.AlreadyConnected -> "You're already connected to $ssid. Monitor shows how it checks out."
         JoinStatus.Cancelled -> "Not saved. Tap Connect to try again."
-        JoinStatus.Suggested -> "Android will show a notification: allow it to connect to $ssid."
+        is JoinStatus.Suggested -> when {
+            join.slow -> "Not connected yet. Your phone may be staying on another Wi-Fi. Open Wi-Fi settings and tap $ssid."
+            join.needsApproval -> "Android will ask once to allow WAVE's networks. Tap Allow, then your phone joins $ssid by itself."
+            else -> "Connecting to $ssid… Android joins it by itself, usually within a few seconds."
+        }
+        JoinStatus.Connected -> "Connected to $ssid. Monitor keeps checking it while WAVE is open."
         is JoinStatus.Failed -> join.message
     }
     Text(
@@ -661,7 +718,12 @@ private fun Buttons(
 ) {
     val advice = state.advice()
     when (state.join) {
-        JoinStatus.Saved, JoinStatus.Suggested, JoinStatus.AlreadyConnected ->
+        is JoinStatus.Suggested -> if (state.join.slow) {
+            PrimaryButton("Open Wi-Fi settings", onClick = onOpenWifiSettings, icon = R.drawable.ic_open_in_new)
+        } else {
+            PrimaryButton("Connecting…", onClick = {}, loading = true, enabled = false)
+        }
+        JoinStatus.Saved, JoinStatus.Connected, JoinStatus.AlreadyConnected ->
             PrimaryButton("Open Monitor", onClick = { onOpenTab(Tab.MONITOR) }, icon = R.drawable.ic_monitor_heart)
         JoinStatus.AlreadySaved ->
             PrimaryButton("Open Wi-Fi settings", onClick = onOpenWifiSettings, icon = R.drawable.ic_open_in_new)

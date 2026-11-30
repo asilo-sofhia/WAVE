@@ -48,10 +48,28 @@ class WifiScanRepository(
     override suspend fun scanNearby(): ScanResult {
         val batch = scanner.scan()
         val state = registry.value
-        val networks = batch.observations
-            .groupBy { it.bssid }.map { (_, same) -> same.maxBy { it.rssi } } // one row per access point
-            .map { classifier.classify(it, state.registryOrNull) }
-        return ScanResult(sortForList(networks), registryInfo(state), batch.scannedAtMillis).also { lastScan = it }
+        return ScanResult(sortForList(classifyAll(batch, state)), registryInfo(state), batch.scannedAtMillis).also { lastScan = it }
+    }
+
+    /** One classified entry per access point (BSSID) in [batch]; the strongest reading wins for repeats. */
+    private fun classifyAll(batch: ScanBatch, state: RegistryState): List<NetworkUi> = batch.observations
+        .groupBy { it.bssid.lowercase() }.map { (_, same) -> same.maxBy { it.rssi } }
+        .map { classifier.classify(it, state.registryOrNull) }
+
+    /**
+     * Every access point in the newest results Android has delivered, whichever screen (or app) asked for them:
+     * Networks' scan, Home's "Check Wi-Fi", or Android's cached results at start-up. Without this, reaching
+     * Network details from Home or Monitor (or after a restart) saw only the connected access point.
+     * Null when no results have arrived yet. Nothing is added beyond what Android reported.
+     */
+    private fun latestNetworks(): List<NetworkUi>? {
+        val batch = scanner.latest.value
+        val scanned = lastScan
+        return when {
+            batch == null -> scanned?.networks
+            scanned != null && scanned.scannedAtMillis >= batch.scannedAtMillis -> scanned.networks
+            else -> classifyAll(batch, registry.value)
+        }
     }
 
     override suspend fun checkConnection(): NetworkUi? {
@@ -61,17 +79,20 @@ class WifiScanRepository(
 
     /** The connected network first, so its details (live) match what Home and Monitor show. */
     override fun findNetwork(bssid: String): NetworkUi? =
-        (listOfNotNull(connection.value) + lastScan?.networks.orEmpty())
+        (listOfNotNull(connection.value) + latestNetworks().orEmpty())
             .firstOrNull { it.bssid.equals(bssid, ignoreCase = true) }
 
+    /** Every access point with [network]'s name: the connected one (live) plus all unique BSSIDs in the newest results. */
     override fun accessPointsOf(network: NetworkUi): List<NetworkUi> {
         if (network.ssid == RegistryClassifier.HIDDEN_NAME) return listOf(network) // hidden names aren't comparable
-        return (listOfNotNull(connection.value) + lastScan?.networks.orEmpty())
+        return (listOfNotNull(connection.value) + latestNetworks().orEmpty())
             .filter { it.ssid == network.ssid }
             .distinctBy { it.bssid.lowercase() }
             .sortedWith(compareBy({ it.verdict.ordinal }, { -it.signal }))
             .ifEmpty { listOf(network) }
     }
+
+    override fun latestScanBssids(): Set<String>? = latestNetworks()?.mapTo(HashSet()) { it.bssid.lowercase() }
 
     /** Null when not on Wi-Fi, or when Android hides the BSSID (no location permission). */
     private fun classifyConnection(conn: WifiConnection?, batch: ScanBatch?, state: RegistryState): NetworkUi? {

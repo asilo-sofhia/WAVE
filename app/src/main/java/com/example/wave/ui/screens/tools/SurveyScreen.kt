@@ -42,7 +42,6 @@ import com.example.wave.data.admin.AdminStatus
 import com.example.wave.data.admin.PublishOutcome
 import com.example.wave.data.admin.PlacePublisher
 import com.example.wave.data.admin.RegistryDraftStore
-import com.example.wave.BuildConfig
 import com.example.wave.data.admin.RegistryJsonWriter
 import com.example.wave.data.exitpath.ExitPathFetcher
 import com.example.wave.data.registryOrNull
@@ -197,9 +196,9 @@ fun SurveyRoute(
     LaunchedEffect(Unit) { container.savedPlaces.refresh() } // an ID card can expire while the app is open
     val admin = saved.activeStatus()
     val session = saved.activeId?.let { container.savedPlaces.session(it) }
-    val list = adminListFor(session, container.scratchDraft, BuildConfig.DEBUG)
+    val list = session?.draft
     if (!canOpenManageRegistry(admin) || list == null) {
-        // Every way in (the gate, Admin Scan's "View details") needs a valid ID card in release builds.
+        // Every way in (the gate, Admin Scan's "View details") needs a valid ID card.
         LaunchedEffect(Unit) { onNeedAdmin() }
         return
     }
@@ -232,7 +231,7 @@ fun SurveyRoute(
         onPublish = { saveAs.launch("registry.json") },
         onClear = { vm.clear() },
         initialTab = initialTab,
-        adminLabel = placeHeader(admin) ?: NO_PLACE_DEBUG_HEADER,
+        adminLabel = placeHeader(admin),
         adminReady = admin.adminLabel() != null,
         publishTo = placeName,
         onPublishToServer = {
