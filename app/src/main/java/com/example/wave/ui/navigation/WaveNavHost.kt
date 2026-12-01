@@ -1,6 +1,7 @@
 package com.example.wave.ui.navigation
 
 import com.example.wave.ui.screens.tools.activeStatus
+import com.example.wave.ui.screens.tools.AdminPlacesRoute
 import com.example.wave.ui.screens.tools.adminToolsUnlocked
 import com.example.wave.ui.screens.tools.AdminIntroScreen
 
@@ -33,6 +34,7 @@ import com.example.wave.ui.screens.tools.AdminAccessRoute
 import com.example.wave.ui.screens.tools.AdminScanRoute
 import com.example.wave.ui.screens.tools.AdminTab
 import com.example.wave.ui.screens.tools.AdminToolsRoute
+import com.example.wave.ui.screens.tools.PublishRoute
 import com.example.wave.ui.screens.tools.SecurityAlertsRoute
 import com.example.wave.ui.screens.tools.RadarRoute
 import com.example.wave.ui.screens.tools.SurveyRoute
@@ -81,9 +83,12 @@ fun WaveNavHost(
                 container = container,
                 onOpenNetwork = { nav.navigate(Routes.detail(it)) },
                 onNeedPermission = { nav.navigate(Routes.PERMISSION) },
-                onOpenTools = { nav.navigate(Routes.NETWORK_TOOLS) },
+                // "Admin" always starts with what admin access is for.
+                onOpenTools = { nav.navigate(Routes.ADMIN_INTRO) },
             )
         }
+        // Admin tools is the hub: Wi-Fi radar and Manage registry always sit directly on top of it (switching between
+        // them clears back to it), so Back from any admin tool returns to Admin tools in one step.
         composable(Routes.NETWORK_TOOLS) {
             // Admin tools: only for approved place admins. Anyone else first sees what admin access is for (or,
             // with a request already made, goes straight back to the registration).
@@ -99,17 +104,30 @@ fun WaveNavHost(
             AdminToolsRoute(
                 container = container,
                 onBack = { nav.popBackStack() },
-                onOpenRadar = { nav.navigate(Routes.RADAR) },
-                onManageRegistry = { nav.navigate(Routes.survey()) },
+                onOpenRadar = { nav.navigate(Routes.RADAR) { launchSingleTop = true } },
+                onManageRegistry = { nav.navigate(Routes.survey()) { launchSingleTop = true } },
+                onPublish = { nav.navigate(Routes.PUBLISH) { launchSingleTop = true } },
                 // The places page replaces the tools, so no screen of the previous place stays underneath.
-                onSwitchPlace = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.NETWORK_TOOLS) { inclusive = true } } },
+                onSwitchPlace = { nav.navigate(Routes.ADMIN_PLACES) { popUpTo(Routes.NETWORK_TOOLS) { inclusive = true } } },
             )
         }
         composable(Routes.ADMIN_INTRO) {
             AdminIntroScreen(
                 onBack = { nav.popBackStack() },
-                // The intro is replaced by the registration, so Back from it returns to Networks.
-                onContinue = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.ADMIN_INTRO) { inclusive = true } } },
+                // With a request or a place on this phone: the list first. Otherwise: the registration form.
+                onContinue = {
+                    val hasPlaces = container.savedPlaces.state.value.places.isNotEmpty()
+                    nav.navigate(if (hasPlaces) Routes.ADMIN_PLACES else Routes.adminAccess())
+                },
+            )
+        }
+        composable(Routes.ADMIN_PLACES) {
+            AdminPlacesRoute(
+                container = container,
+                onBack = { nav.popBackStack() },
+                onOpen = { ready -> nav.navigate(if (ready) Routes.NETWORK_TOOLS else Routes.adminAccess()) },
+                onAddPlace = { nav.navigate(Routes.adminAccess(add = true)) },
+                onEmpty = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.ADMIN_PLACES) { inclusive = true } } },
             )
         }
         composable(Routes.SECURITY_ALERTS) {
@@ -137,17 +155,21 @@ fun WaveNavHost(
                 container = container,
                 bssid = entry.arguments?.getString(Routes.ARG_BSSID).orEmpty(),
                 onBack = { nav.popBackStack() },
-                onOpenNetwork = { nav.navigate(Routes.adminScan(it)) },
-                onViewDetails = { tab -> nav.navigate(Routes.survey(tab)) },
+                onOpenNetwork = { nav.navigate(Routes.adminScan(it)) { popUpTo(Routes.ADMIN_SCAN) { inclusive = true } } },
+                onViewDetails = { tab -> nav.navigate(Routes.survey(tab)) { popUpTo(Routes.NETWORK_TOOLS); launchSingleTop = true } },
             )
         }
         composable(
             Routes.ADMIN_ACCESS,
-            arguments = listOf(navArgument(Routes.ARG_CERT) { type = NavType.StringType; nullable = true; defaultValue = null }),
+            arguments = listOf(
+                navArgument(Routes.ARG_CERT) { type = NavType.StringType; nullable = true; defaultValue = null },
+                navArgument(Routes.ARG_ADD) { type = NavType.BoolType; defaultValue = false },
+            ),
         ) { entry ->
             AdminAccessRoute(
                 container = container,
                 certText = entry.arguments?.getString(Routes.ARG_CERT),
+                startAdding = entry.arguments?.getBoolean(Routes.ARG_ADD) ?: false,
                 onBack = { nav.popBackStack() },
                 // Approved (or the debug skip): the registration page is replaced by the admin tools, so Back from
                 // them returns to Networks.
@@ -164,10 +186,20 @@ fun WaveNavHost(
             SurveyRoute(
                 container = container,
                 onBack = { nav.popBackStack() },
-                onOpenRadar = { nav.navigate(Routes.RADAR) },
+                onOpenRadar = { nav.navigate(Routes.RADAR) { popUpTo(Routes.NETWORK_TOOLS); launchSingleTop = true } },
                 initialTab = entry.arguments?.getString(Routes.ARG_TAB)
                     ?.let { name -> AdminTab.entries.firstOrNull { it.name == name } } ?: AdminTab.APPROVED,
                 onNeedAdmin = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.SURVEY) { inclusive = true } } },
+                onContinue = { nav.navigate(Routes.PUBLISH) { launchSingleTop = true } },
+            )
+        }
+        composable(Routes.PUBLISH) {
+            PublishRoute(
+                container = container,
+                onBack = { nav.popBackStack() },
+                onNeedAdmin = { nav.navigate(Routes.adminAccess()) { popUpTo(Routes.PUBLISH) { inclusive = true } } },
+                // Publishing is the last step: back to Admin tools (closing Manage registry too).
+                onDone = { if (!nav.popBackStack(Routes.NETWORK_TOOLS, inclusive = false)) nav.popBackStack() },
             )
         }
         composable(

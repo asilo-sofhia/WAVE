@@ -19,7 +19,7 @@ sealed interface CardDelivery {
     /** The owner's ID card arrived and was checked; [result] says whether it was installed. */
     data class Arrived(val result: InstallResult) : CardDelivery
 
-    /** No usable answer from the server ([why] is for the screen). The manual way still works. */
+    /** No usable answer from the server ([why] is for the screen). */
     data class Unreachable(val why: String) : CardDelivery
 }
 
@@ -35,7 +35,7 @@ class AdminCardDelivery(private val server: PlaceServer, private val install: (c
     suspend fun send(requestText: String): CardDelivery = try {
         when (val result = server.sendAdminRequest(requestText)) {
             "RECEIVED" -> CardDelivery.Waiting
-            "UPLOADS_OFF" -> CardDelivery.Unreachable("This WAVE server doesn't take admin requests. Send your request another way.")
+            "UPLOADS_OFF" -> CardDelivery.Unreachable("This WAVE server doesn't take admin requests yet. Ask the WAVE owner.")
             "TOO_MANY", "STORAGE_UNAVAILABLE" -> CardDelivery.Unreachable("The WAVE server is busy. Try again in a few minutes.")
             else -> CardDelivery.Unreachable("The WAVE server didn't accept the request ($result).")
         }
@@ -58,6 +58,6 @@ class AdminCardDelivery(private val server: PlaceServer, private val install: (c
     }
 
     private companion object {
-        const val OFFLINE = "Couldn't reach the WAVE server. Check your internet, or send your request another way."
+        const val OFFLINE = "Couldn't reach the WAVE server. Check your internet and try again."
     }
 }

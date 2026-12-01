@@ -62,6 +62,15 @@ class RegistryJsonWriterTest {
         assertEquals(expected, RegistryJsonWriter.write(registry))
     }
 
+    /** Per-network providers are written only when set, and read back as written. */
+    @Test
+    fun networkProvidersRoundTrip() {
+        assertFalse(RegistryJsonWriter.write(registry).contains("\"asns\""))
+        val withAsns = registry.copy(networks = registry.networks.map { it.copy(asns = listOf(CampusAsn(4775, "Globe"))) })
+        val parsed = com.example.wave.data.registry.RegistryJson.parse(RegistryJsonWriter.write(withAsns).toByteArray())
+        assertEquals(withAsns.networks, parsed.networks)
+    }
+
     @Test
     fun usesLfOnly() {
         val out = RegistryJsonWriter.write(registry)

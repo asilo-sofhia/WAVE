@@ -210,3 +210,38 @@ def test_test_vectors_generate_and_self_check():
     assert {c["expect"] for c in v["qr_cases"]} == {
         ws.VALID, ws.UNSIGNED, ws.MALFORMED, ws.UNKNOWN_KEY, ws.BAD_SIGNATURE, ws.EXPIRED
     }
+
+
+# ---- optional per-network providers (networks[].asns) ----
+def _with_network_asns(asns):
+    reg = json.loads((ROOT / "registry" / "registry.json").read_text())
+    reg["networks"][0]["asns"] = asns
+    return json.dumps(reg).encode()
+
+
+def test_valid_network_asns():
+    _, errors, _ = ws.validate_registry(_with_network_asns([{"asn": 4775, "name": "Globe Telecoms"}]))
+    assert errors == []
+
+
+@pytest.mark.parametrize("asns", ["Globe", [{"asn": 0, "name": "x"}], [{"asn": "4775", "name": "x"}], [{"asn": 4775}]])
+def test_bad_network_asns_are_errors(asns):
+    _, errors, _ = ws.validate_registry(_with_network_asns(asns))
+    assert any(".asns" in e for e in errors), errors
+
+
+# ---- a place registry may have no networks (Clear list); the campus registry may not ----
+def test_empty_place_registry_is_valid():
+    reg = json.loads((ROOT / "registry" / "registry.json").read_text())
+    reg["networks"] = []
+    reg["blocked"] = []
+    reg["place_id"] = "kape-tayo"
+    _, errors, _ = ws.validate_registry(json.dumps(reg).encode())
+    assert errors == []
+
+
+def test_empty_campus_registry_is_refused():
+    reg = json.loads((ROOT / "registry" / "registry.json").read_text())
+    reg["networks"] = []
+    _, errors, _ = ws.validate_registry(json.dumps(reg).encode())
+    assert any("non-empty" in e for e in errors), errors

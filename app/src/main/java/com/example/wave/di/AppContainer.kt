@@ -1,5 +1,6 @@
 package com.example.wave.di
 
+import com.example.wave.data.registryOrNull
 import com.example.wave.alerts.AlertNavigation
 import com.example.wave.alerts.AlertNotifier
 import com.example.wave.alerts.AlertPreferences
@@ -123,6 +124,9 @@ class AppContainer(context: Context) {
         CombinedRegistryRepository(syncingRegistry, placeLists.lists, { placeLists.sync() }, appScope)
     val registryRepository: RegistryRepository = combinedRegistry
 
+    /** Who blocks an access point: a place's name, or "WAVE" for the campus list (the Wi-Fi radar shows it). */
+    val blockedBy: (bssid: String) -> List<String> = combinedRegistry::blockedBy
+
     /** The places this phone is a saved admin for (CONTRACT §6), each with its own Keystore key, card and list. */
     val savedPlaces = SavedPlaces(File(context.filesDir, "admin"), keyFor = { KeystoreAdminKeys(context, it) })
 
@@ -142,6 +146,9 @@ class AppContainer(context: Context) {
 
     /** Asks the server for its registry now (debug menu's Update registry button). */
     val registrySync: suspend () -> RegistrySync = { syncingRegistry.sync(force = true) }
+
+    /** Downloads the places' signed lists now (e.g. right after this phone published one), skipping the 1-min limit. */
+    val placeListsSync: suspend () -> Unit = { placeLists.sync(force = true) }
 
     val classifier: NetworkClassifier = RegistryClassifier()
 
@@ -176,6 +183,14 @@ class AppContainer(context: Context) {
 
     val exitPathChecker: ExitPathChecker =
         exitPathFetcher?.let { ServerExitPathChecker(it, registryRepository.state, asnsFor = combinedRegistry::asnsFor) } ?: FakeExitPathChecker(store)
+
+    /** Admins: each approved Wi-Fi's internet provider is detected by itself while connected to it. Off in demo mode. */
+    private val providerAutoDetect = exitPathFetcher?.let { fetcher ->
+        com.example.wave.data.admin.ProviderAutoDetect(
+            appScope, scanRepository.connection, savedPlaces.state, { savedPlaces.session(it)?.draft }, fetcher,
+            { registryRepository.state.value.registryOrNull },
+        ).also { it.start() }
+    }
 
     /** Security Alerts: the user's notification choices, Android's permission state, and the notifier. */
     val alertPrefs = AlertPreferences(prefs)

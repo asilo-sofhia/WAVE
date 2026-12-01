@@ -1,6 +1,9 @@
 package com.example.wave.ui.screens.tools
 
 import androidx.compose.foundation.border
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.draw.clip
@@ -38,6 +41,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.wave.R
+import com.example.wave.ui.components.WaveAlertDialog
+import com.example.wave.data.admin.PublishOutcome
 import com.example.wave.data.admin.RegistryDraft
 import com.example.wave.ui.components.PrimaryButton
 import com.example.wave.ui.components.SecondaryButton
@@ -52,38 +57,98 @@ import com.example.wave.ui.theme.Spacing
 enum class AdminTab { APPROVED, BLOCKED }
 
 /** Feedback from the admin actions (provider detection, publishing, clearing). */
-data class AdminActionsUi(val detecting: Boolean = false, val message: String? = null, val publishing: Boolean = false)
+data class AdminActionsUi(
+    val message: String? = null,
+    val publishing: Boolean = false,
+    /** Detect internet provider (in a network's sheet) is running. */
+    val detecting: Boolean = false,
+    /** Its last result, shown under the button. */
+    val providerMessage: String? = null,
+    /** How the last Publish list ended, shown as a popup with Wavey until dismissed. */
+    val publishResult: PublishResult? = null,
+)
+
+/** The end of a Publish list tap: published, cancelled at the unlock, or failed (with why). */
+data class PublishResult(val kind: Kind, val text: String, /** An empty list (Clear list). */ val cleared: Boolean = false) {
+    enum class Kind { PUBLISHED, CANCELLED, FAILED }
+}
+
+/** Sorts a publish outcome into the popup's three cases; [text] is the same wording as before. */
+fun publishResult(outcome: PublishOutcome, text: String, cleared: Boolean = false): PublishResult = PublishResult(
+    kind = when {
+        (outcome as? PublishOutcome.Answered)?.answer?.result == "STORED" -> PublishResult.Kind.PUBLISHED
+        outcome == PublishOutcome.NeedsUnlock -> PublishResult.Kind.CANCELLED
+        else -> PublishResult.Kind.FAILED
+    },
+    text = text,
+    cleared = cleared,
+)
 
 /**
- * One approved or blocked network (its radios grouped): Wi-Fi icon, name, details and decision, with an edit button.
- * The whole row opens the edit sheet too.
+ * One approved or blocked network (its radios grouped): Wi-Fi icon, name and details, with a chevron.
+ * The whole row opens its details sheet.
  */
 @Composable
-fun NetworkEntryRow(title: String, detail: String, status: DraftStatus, onEdit: () -> Unit) {
+fun NetworkEntryRow(
+    title: String,
+    detail: String,
+    status: DraftStatus,
+    onEdit: () -> Unit,
+    provider: String? = null,
+    /** Null: normal row (opens details). True/false: selection mode, the row is a checkbox. */
+    selected: Boolean? = null,
+    onToggle: () -> Unit = {},
+    /** Long press starts selecting (with this row ticked). */
+    onLongPress: (() -> Unit)? = null,
+) {
     val shape = RoundedCornerShape(18.dp)
-    WaveCard(Modifier.fillMaxWidth().clip(shape), color = Color.White, shape = shape, padding = 0.dp) {
+    val selecting = selected != null
+    WaveCard(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .then(if (selected == true) Modifier.border(2.dp, Blue700, shape) else Modifier),
+        color = Color.White,
+        shape = shape,
+        padding = 0.dp,
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable(onClickLabel = "Edit", role = Role.Button, onClick = onEdit)
+                .then(
+                    if (selecting) {
+                        Modifier.toggleable(value = selected == true, role = Role.Checkbox, onValueChange = { onToggle() })
+                    } else {
+                        Modifier.combinedClickable(onClickLabel = "Details", role = Role.Button, onClick = onEdit, onLongClickLabel = "Select", onLongClick = onLongPress)
+                    },
+                )
                 .heightIn(min = 62.dp)
-                .padding(start = Spacing.l, end = Spacing.xs),
+                .padding(start = if (selecting) Spacing.s else Spacing.l, end = Spacing.m),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(painterResource(R.drawable.ic_wifi), contentDescription = null, tint = Blue700, modifier = Modifier.size(26.dp))
+            if (selecting) {
+                // The row itself is the checkbox (one touch target, read as one item).
+                Checkbox(checked = selected == true, onCheckedChange = null, modifier = Modifier.padding(horizontal = Spacing.xs))
+            } else {
+                Icon(painterResource(R.drawable.ic_wifi), contentDescription = null, tint = Blue700, modifier = Modifier.size(26.dp))
+            }
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
                 FitText(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = Navy900)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(detail, style = MaterialTheme.typography.bodySmall, color = Slate600, modifier = Modifier.weight(1f, fill = false))
-                    Spacer(Modifier.width(Spacing.s))
-                    StatusPill(status.style(), compact = true)
+                // No Approved / Blocked pill: the tab above already says which list this is.
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = Slate600)
+                provider?.let {
+                    Text(
+                        "Internet: $it",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = if (it == NOT_DETECTED) FontWeight.Bold else FontWeight.Normal),
+                        color = if (it == NOT_DETECTED) Navy900 else Slate600,
+                    )
                 }
             }
-            IconButton(onClick = onEdit) {
-                Box(Modifier.size(34.dp).border(2.dp, Blue700, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(R.drawable.ic_edit), contentDescription = "Edit $title", tint = Blue700, modifier = Modifier.size(18.dp))
-                }
+            if (!selecting) {
+                // A chevron, not a pencil: the sheet is mainly details (with a few actions). The whole row is the button.
+                Spacer(Modifier.width(Spacing.s))
+                Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = Blue700, modifier = Modifier.size(24.dp))
             }
         }
     }
@@ -92,91 +157,4 @@ fun NetworkEntryRow(title: String, detail: String, status: DraftStatus, onEdit: 
 @Composable
 fun EmptyNote(text: String) {
     Text(text, style = MaterialTheme.typography.bodyMedium, color = Slate600, modifier = Modifier.padding(vertical = Spacing.m))
-}
-
-/**
- * Bottom of Manage registry: the campus internet provider, publishing the list, and clearing it.
- * Publishing saves registry.json; it still has to be signed on the laptop (the phone never has the campus key)
- * and uploaded to the WAVE server, which every phone downloads from.
- */
-@Composable
-fun AdminActionsCard(
-    draft: RegistryDraft,
-    ui: AdminActionsUi,
-    onDetectProvider: () -> Unit,
-    onPublish: () -> Unit,
-    onClear: () -> Unit,
-    /** The place this phone publishes for (a valid admin ID card), or null: then the list is saved as a file. */
-    publishTo: String? = null,
-    onPublishToServer: () -> Unit = {},
-) {
-    val summary = summarize(draft)
-    var confirmClear by remember { mutableStateOf(false) }
-    var confirmPublish by remember { mutableStateOf(false) }
-    WaveCard(Modifier.fillMaxWidth().padding(top = Spacing.m), color = Color.White) {
-        Text("Campus provider", style = MaterialTheme.typography.titleMedium, color = Navy900, modifier = Modifier.semantics { heading() })
-        Text(
-            if (summary.campusAsnMissing) "Not set. Connect to campus Wi-Fi, then tap Detect."
-            else draft.campusAsns.filter { it.asn != 0 }.joinToString { "AS${it.asn} ${it.name}" },
-            style = MaterialTheme.typography.bodyMedium,
-            color = Slate600,
-        )
-        Spacer(Modifier.height(Spacing.s))
-        SecondaryButton(if (ui.detecting) "Detecting…" else "Detect campus provider", onClick = onDetectProvider, enabled = !ui.detecting, icon = R.drawable.ic_wifi)
-
-        Spacer(Modifier.height(Spacing.l))
-        Text("Publish list", style = MaterialTheme.typography.titleMedium, color = Navy900, modifier = Modifier.semantics { heading() })
-        if (publishTo != null) {
-            Text(
-                "Signed on this phone with your admin key and sent to the WAVE server. Every phone downloads it.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Slate600,
-            )
-            Spacer(Modifier.height(Spacing.s))
-            PrimaryButton(
-                "Publish to $publishTo",
-                onClick = { confirmPublish = true },
-                enabled = summary.canExport,
-                loading = ui.publishing,
-                icon = R.drawable.ic_shield_check,
-            )
-        } else {
-            Text(
-                "Users' phones only trust a list stamped with the campus key, which stays on the laptop. " +
-                    "Save the list here, sign it on the laptop, then upload it to the WAVE server: every phone downloads it.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Slate600,
-            )
-            Spacer(Modifier.height(Spacing.s))
-            PrimaryButton("Save list for publishing", onClick = onPublish, enabled = summary.canExport, icon = R.drawable.ic_open_in_new)
-        }
-        if (!summary.canExport) {
-            Text("Approve at least one network first.", style = MaterialTheme.typography.bodySmall, color = Slate600)
-        }
-        ui.message?.let {
-            Spacer(Modifier.height(Spacing.s))
-            Text(it, style = MaterialTheme.typography.bodyMedium, color = Navy900)
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            WaveTextButton("Clear list", onClick = { confirmClear = true })
-        }
-    }
-    if (confirmPublish && publishTo != null) {
-        PublishConfirmDialog(
-            placeName = publishTo,
-            networks = summary.networkCount,
-            blocked = summary.blockedCount,
-            onPublish = { confirmPublish = false; onPublishToServer() },
-            onDismiss = { confirmPublish = false },
-        )
-    }
-    if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("Clear the list?") },
-            text = { Text("Every approved and blocked network, and the campus provider, are removed from this phone's list.") },
-            confirmButton = { TextButton(onClick = { confirmClear = false; onClear() }) { Text("Clear") } },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
-        )
-    }
 }

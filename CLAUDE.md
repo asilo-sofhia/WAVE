@@ -14,7 +14,7 @@ Kotlin, Jetpack Compose, Material 3, Navigation Compose, ViewModel + StateFlow. 
 
 ## Design
 - Mockups in docs/mockups/ are the visual inspiration, not pixel-exact specs.
-- Mascot: Wavey the dolphin. Moods: NORMAL, HAPPY, UNCOMFORTABLE, CURIOUS (still checking), CONFUSED, SCARED, QR_PEEK, WAVING (greeting only, never a verdict), SAD (QR codes that can't be used only: not Wi-Fi, altered, expired). All art goes through one `Wavey(mood)` composable; moods without real art yet use placeholders there.
+- Mascot: Wavey the dolphin. Moods: NORMAL, HAPPY, UNCOMFORTABLE, CURIOUS (still checking), CONFUSED, SCARED, QR_PEEK, WAVING (greeting only, never a verdict), SAD (QR codes that can't be used: not Wi-Fi, altered, expired; and the confirmations to cancel or delete a request or remove a place). All art goes through one `Wavey(mood)` composable; moods without real art yet use placeholders there.
 - Verdict moods, the same on every screen (one rule: `waveyMoodFor` in model/WaveyMood.kt): Verified = HAPPY, Unknown = CONFUSED, Warning (possible evil twin) = SCARED. Connected with a failed exit-path check = SCARED.
 - QR result screen: any real Wi-Fi QR is judged by its network nearby (Verified / Unknown / Warning = possible evil twin); the signature is extra info. Only codes without Wi-Fi details are "Invalid QR Code".
 - Verdict colors (as in the mockups): Verified = green + check icon, Warning = red + triangle, Unknown/Pending = yellow (amber) + "?" / clock. Neutral states (not checked, skipped, not connected) = gray. Never color alone.

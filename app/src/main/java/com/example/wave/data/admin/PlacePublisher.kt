@@ -57,7 +57,7 @@ class PlacePublisher(
 
     suspend fun prepare(draft: RegistryDraft): PublishStep {
         val (cert, cardText) = enrollment.validCard() ?: return PublishOutcome.NotAdmin
-        if (draft.approved.isEmpty()) return PublishOutcome.NothingToPublish
+        // An empty list is published too: that's how a place withdraws its networks (Clear list).
         val version = try {
             server.latestVersion(cert.placeId) + 1
         } catch (e: CancellationException) {

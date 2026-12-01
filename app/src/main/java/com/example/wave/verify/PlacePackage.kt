@@ -40,7 +40,7 @@ object PlacePackage {
         val registry = RegistryJson.parse(bytes)
         val regPlace = JSONObject(String(bytes, Charsets.UTF_8)).opt("place_id") as? String
         require(regPlace != null && AdminCert.PLACE_ID.matches(regPlace)) { "a place registry needs place_id" }
-        require(registry.networks.isNotEmpty()) { "networks must not be empty" }
+        // A place list may be empty (the place cleared it) or only block (CONTRACT §7).
 
         // 2. The ID card, at the time the list was issued; the list can't outlive the card.
         val (certResult, cert) = AdminCert.verify(fields.getValue("cert"), rootKeys, at = registry.issuedAt)
