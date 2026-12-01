@@ -20,6 +20,8 @@ import com.example.wave.data.WifiConnection
 import com.example.wave.data.WifiScanner
 import com.example.wave.model.ScanObservation
 import com.example.wave.model.WifiStandard
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +47,11 @@ class AndroidWifiScanner(
     locationGranted: StateFlow<Boolean>,
 ) : WifiScanner {
 
+    data class Join(val network: Network, val ssid: String?, val bssid: String?)
+
+    private val joins = Channel<Join>(Channel.CONFLATED)
+    val newConnections = joins.receiveAsFlow()
+
     private val app = context.applicationContext
     private val wifi: WifiManager = app.getSystemService(WifiManager::class.java)
     private val connectivity: ConnectivityManager = app.getSystemService(ConnectivityManager::class.java)
@@ -63,6 +70,12 @@ class AndroidWifiScanner(
     val currentNetwork: Network? get() = wifiNetwork
     @Volatile private var lastInfo: WifiInfo? = null
     @Volatile private var lastLink: LinkProperties? = null
+
+    // Android replays existing networks when registering a callback, including after a permission grant.
+    @Suppress("DEPRECATION")
+    private val observedNetworks = connectivity.allNetworks.filterTo(mutableSetOf()) {
+        connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }
 
     init {
         // Results arrive for our scans and for scans other apps (or the system) start.
@@ -131,8 +144,7 @@ class AndroidWifiScanner(
         val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    wifiNetwork = network
-                    update(caps.transportInfo as? WifiInfo)
+                    update(network, caps.transportInfo as? WifiInfo)
                 }
                 override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) = linkChanged(network, link)
                 override fun onLost(network: Network) = lost(network)
@@ -140,9 +152,8 @@ class AndroidWifiScanner(
         } else {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    wifiNetwork = network
                     @Suppress("DEPRECATION") // the only way on Android 10-11
-                    update(wifi.connectionInfo)
+                    update(network, wifi.connectionInfo)
                 }
                 override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) = linkChanged(network, link)
                 override fun onLost(network: Network) = lost(network)
@@ -157,6 +168,7 @@ class AndroidWifiScanner(
     }
 
     private fun lost(network: Network) {
+        observedNetworks.remove(network)
         if (network == wifiNetwork) {
             wifiNetwork = null
             lastInfo = null
@@ -171,10 +183,15 @@ class AndroidWifiScanner(
         emitConnection()
     }
 
-    private fun update(info: WifiInfo?) {
-        if (info == null) return
-        lastInfo = info
-        emitConnection()
+    private fun update(network: Network, info: WifiInfo?) {
+        wifiNetwork = network
+        if (info != null) {
+            lastInfo = info
+            emitConnection()
+        }
+        if (observedNetworks.add(network)) {
+            joins.trySend(Join(network, cleanSsid(info?.ssid), bssidOrNull(info?.bssid)))
+        }
     }
 
     /** One live snapshot from the latest WifiInfo (radio) + LinkProperties (addresses). */

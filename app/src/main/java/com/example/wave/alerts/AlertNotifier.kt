@@ -12,6 +12,7 @@ import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.example.wave.model.Verdict
 import com.example.wave.MainActivity
 import com.example.wave.R
 import com.example.wave.domain.describe
@@ -62,7 +63,64 @@ class AlertNotifier(private val context: Context) {
             description = "Suspicious access points near your Wi-Fi, and switches to an untrusted access point."
             lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
         }
-        context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val connections = NotificationChannel(CONNECTION_CHANNEL_ID, "Wi-Fi connections", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Shows a pop-up when your phone joins Wi-Fi."
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+        }
+        context.getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(channel, connections))
+    }
+
+    fun postConnection(ssid: String?, verdict: Verdict?) {
+        val manager = NotificationManagerCompat.from(context)
+        if (!manager.areNotificationsEnabled()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+
+        val tap = PendingIntent.getActivity(
+            context, 0,
+            Intent(context, MainActivity::class.java).putExtra(EXTRA_OPEN, OPEN_MONITOR)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = NotificationCompat.Builder(context, CONNECTION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_wifi)
+            .setContentTitle("Wi-Fi connected")
+            .setContentText("Your phone joined a Wi-Fi network.")
+            .setContentIntent(tap)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        val publicVersion = builder.build()
+        val name = ssid?.takeIf { it.isNotBlank() } ?: "this network"
+        val (title, message, icon) = when (verdict) {
+            Verdict.VERIFIED -> Triple(
+                "Wi-fi Verified",
+                "Verified! ${ssid ?: "This network"} matches WAVE’s trusted records.",
+                R.drawable.ic_shield_check,
+            )
+            Verdict.WARNING -> Triple(
+                "Possible Evil Twin",
+                "${ssid ?: "This network"} may be impersonating another network. Open Monitor before signing in.",
+                R.drawable.ic_warning,
+            )
+            Verdict.UNKNOWN, null -> Triple(
+                "Unknown Wifi",
+                "WAVE can’t verify $name yet.",
+                R.drawable.ic_shield_question,
+            )
+        }
+        builder.setSmallIcon(icon)
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+        if (verdict == Verdict.WARNING) {
+            builder.addAction(R.drawable.ic_monitor, "Open Monitor", tap)
+        }
+        try {
+            manager.notify(CONNECTION_CHANNEL_ID, 0, builder.setPublicVersion(publicVersion).build())
+        } catch (_: SecurityException) {
+            // Notification permission changed during delivery.
+        }
     }
 
     fun post(alert: SecurityAlert) {
@@ -123,7 +181,7 @@ class AlertNotifier(private val context: Context) {
                 Triple(
                     "Wi-Fi switched to a suspicious access point",
                     "Your phone moved to an access point of \"$ssid\" that doesn't match WAVE's trusted records. " +
-                        "Avoid signing in until you check it.",
+                            "Avoid signing in until you check it.",
                     OPEN_MONITOR,
                 )
             } else {
@@ -137,6 +195,7 @@ class AlertNotifier(private val context: Context) {
     }
 
     companion object {
+        private const val CONNECTION_CHANNEL_ID = "wifi_connections"
         const val CHANNEL_ID = "security_alerts"
 
         /** Intent extra telling MainActivity which screen to open: [OPEN_MONITOR] or [OPEN_DETAIL_PREFIX] + BSSID. */

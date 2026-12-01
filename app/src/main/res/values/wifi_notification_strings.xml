@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wifi_popup_verified">Verified! %1$s matches WAVE’s trusted records.</string>
+    <string name="wifi_popup_unknown">WAVE can’t verify %1$s yet.</string>
+    <string name="wifi_popup_warning">WAVE found a warning for %1$s. Avoid signing in until you review it.</string>
+</resources>

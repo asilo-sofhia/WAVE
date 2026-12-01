@@ -50,6 +50,10 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.last
+import com.example.wave.model.needsExitPathCheck
+import com.example.wave.model.withExitPath
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -67,7 +71,7 @@ class AppContainer(context: Context) {
     /** Background work (registry sync, scans). A failure there is logged, never a crash. */
     private val appScope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default +
-            CoroutineExceptionHandler { _, e -> android.util.Log.w("WaveApp", "Background task failed", e) },
+                CoroutineExceptionHandler { _, e -> android.util.Log.w("WaveApp", "Background task failed", e) },
     )
     private val prefs = context.getSharedPreferences("wave_prefs", Context.MODE_PRIVATE)
 
@@ -145,6 +149,11 @@ class AppContainer(context: Context) {
 
     val classifier: NetworkClassifier = RegistryClassifier()
 
+    /** Security Alerts: the user's notification choices, Android's permission state, and the notifier. */
+    val alertPrefs = AlertPreferences(prefs)
+    private val alertNotifier = AlertNotifier(context)
+    val notificationAccess = NotificationAccess(context)
+
     private val androidScanner: AndroidWifiScanner? =
         if (realWifi) AndroidWifiScanner(context, appScope, locationPermission.granted) else null
 
@@ -177,10 +186,26 @@ class AppContainer(context: Context) {
     val exitPathChecker: ExitPathChecker =
         exitPathFetcher?.let { ServerExitPathChecker(it, registryRepository.state, asnsFor = combinedRegistry::asnsFor) } ?: FakeExitPathChecker(store)
 
-    /** Security Alerts: the user's notification choices, Android's permission state, and the notifier. */
-    val alertPrefs = AlertPreferences(prefs)
-    private val alertNotifier = AlertNotifier(context)
-    val notificationAccess = NotificationAccess(context)
+    init {
+        androidScanner?.let { scanner ->
+            appScope.launch {
+                scanner.newConnections.collectLatest { join ->
+                    if (!alertPrefs.notifications.value || scanner.currentNetwork != join.network) return@collectLatest
+                    val network = join.bssid?.let { bssid ->
+                        scanRepository.checkConnection()?.takeIf { it.bssid.equals(bssid, ignoreCase = true) }
+                    }
+                    if (scanner.currentNetwork != join.network) return@collectLatest
+                    val effective = if (network != null && network.needsExitPathCheck()) {
+                        network.withExitPath(exitPathChecker.check(network).last())
+                    } else network
+                    val sameAccessPoint = join.bssid == null || scanner.connection.value?.bssid == join.bssid
+                    if (scanner.currentNetwork == join.network && sameAccessPoint && alertPrefs.notifications.value) {
+                        alertNotifier.postConnection(join.ssid, effective?.verdict)
+                    }
+                }
+            }
+        }
+    }
 
     /** Watches the connection while WAVE runs; in-app warnings always, notifications when allowed. */
     val securityAlerts = SecurityAlertMonitor(scanRepository, alertPrefs, notificationAccess, alertNotifier, appScope)
