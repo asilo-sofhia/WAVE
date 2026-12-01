@@ -51,9 +51,10 @@ class RegistryDraftStore(private val file: File) {
         _draft.value = next
     }
 
-    /** Empties the list (approved, blocked and campus provider). */
+    /** Empties the list (approved, blocked and internet providers). */
     suspend fun clear(current: Registry?) = lock.withLock {
         val fresh = RegistryDraft.empty(maxOf(_draft.value?.baseVersion ?: 0, current?.version ?: 0))
+            .copy(publishedKey = _draft.value?.publishedKey)
         save(fresh)
         _draft.value = fresh
     }
@@ -82,10 +83,12 @@ class RegistryDraftStore(private val file: File) {
                             .put("band", SecurityMapping.bandToContract(it.band)).put("channel", it.channel)
                             .put("building", it.building).put("rssi_min", it.rssiMin).put("rssi_max", it.rssiMax)
                             .put("source", it.source.name)
+                            .put("asns", JSONArray(it.asns.map { a -> JSONObject().put("asn", a.asn).put("name", a.name) }))
                     },
                 ),
             )
             .put("blocked", JSONArray(d.blocked.map { JSONObject().put("bssid", it.bssid).put("ssid", it.ssid).put("reason", it.reason) }))
+            .put("published_key", d.publishedKey ?: JSONObject.NULL)
             .toString(2)
 
         /** Null when the file is damaged: the caller starts a fresh draft instead of crashing. */
@@ -105,9 +108,11 @@ class RegistryDraftStore(private val file: File) {
                         rssiMin = it.getInt("rssi_min"),
                         rssiMax = it.getInt("rssi_max"),
                         source = DraftSource.valueOf(it.getString("source")),
+                        asns = it.optJSONArray("asns")?.objects()?.map { a -> CampusAsn(a.getInt("asn"), a.getString("name")) }.orEmpty(),
                     )
                 },
                 blocked = o.getJSONArray("blocked").objects().map { BlockedAp(it.getString("bssid"), it.getString("ssid"), it.getString("reason")) },
+                publishedKey = if (o.isNull("published_key")) null else o.optString("published_key").ifEmpty { null },
             )
         } catch (e: Exception) {
             null

@@ -45,6 +45,42 @@ class RegistryDraftTest {
         assertEquals(listOf("6a:3f:00:11:22:9c"), r.blocked.map { it.bssid })
     }
 
+    /** Detect on a network sets its provider on all its radios; the export carries it per network. */
+    @Test
+    fun providerIsSavedPerNetwork() {
+        val globe = CampusAsn(4775, "Globe")
+        val pldt = CampusAsn(9299, "PLDT")
+        val d = v1
+            .approve(listOf(surveyed("00:1a:2b:00:00:02", ssid = "Canteen"), surveyed("00:1a:2b:00:00:03", security = SecurityType.WPA2_PERSONAL)))
+            .withNetworkAsn("00:1A:2B:00:00:01", globe)!!
+            .withNetworkAsn("00:1a:2b:00:00:02", pldt)!!
+            .withNetworkAsn("00:1a:2b:00:00:02", pldt)!! // detecting again doesn't duplicate
+        val r = d.toRegistry(now)
+        assertEquals(listOf(globe), r.networks.single { it.ssid == "BATSTATEU-ICT" }.asns)
+        assertEquals(listOf(pldt), r.networks.single { it.ssid == "Canteen" }.asns)
+        // A radio added later to a network that has a provider gets it too.
+        assertEquals(listOf(globe), d.approve(listOf(surveyed("00:1a:2b:00:00:04"))).approved.single { it.bssid == "00:1a:2b:00:00:04" }.asns)
+        // Not an approved access point: nothing to save it on.
+        assertNull(d.withNetworkAsn("6a:3f:00:11:22:9c", globe))
+    }
+
+    @Test
+    fun providerSurvivesSavingTheDraft() {
+        val d = v1.withNetworkAsn("00:1a:2b:00:00:01", CampusAsn(4775, "Globe"))!!
+        assertEquals(d, RegistryDraftStore.decode(RegistryDraftStore.encode(d)))
+    }
+
+    /** After publishing, the list counts as published until something in it changes (and survives a restart). */
+    @Test
+    fun remembersWhatWasPublished() {
+        assertTrue(!v1.isPublished)
+        val published = v1.copy(baseVersion = 2, publishedKey = v1.contentKey())
+        assertTrue(published.isPublished)
+        assertEquals(published, RegistryDraftStore.decode(RegistryDraftStore.encode(published)))
+        assertTrue(!published.block("aa:bb:cc:00:00:01", "X", "Fake copy of our Wi-Fi").isPublished)
+        assertTrue(!published.withNetworkAsn("00:1a:2b:00:00:01", CampusAsn(4775, "Globe"))!!.isPublished)
+    }
+
     @Test
     fun approveRemovesFromBlocked() {
         val d = v1.approve(listOf(surveyed("6a:3f:00:11:22:9c")))

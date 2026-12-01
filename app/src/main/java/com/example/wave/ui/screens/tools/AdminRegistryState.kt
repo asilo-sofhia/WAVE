@@ -6,6 +6,7 @@ import com.example.wave.data.admin.DraftSource
 import com.example.wave.data.admin.RegistryDraft
 import com.example.wave.data.admin.surveyedRange
 import com.example.wave.domain.RegistryClassifier
+import com.example.wave.model.CampusAsn
 import com.example.wave.model.NetworkUi
 import com.example.wave.model.SecurityMapping
 import com.example.wave.model.SecurityType
@@ -115,13 +116,29 @@ fun approvedGroups(draft: RegistryDraft): List<ApprovedGroup> =
         .map { (key, aps) -> ApprovedGroup(key.first, key.second, aps.sortedBy { it.bssid }) }
         .sortedWith(compareBy({ it.ssid }, { it.security.name }))
 
+/**
+ * Manage registry's Approved cards: one per access point (so each can be opened, removed or selected on its own).
+ * Sorted by network name, then address. The internet provider stays per network ([providerRow]).
+ */
+fun approvedCards(draft: RegistryDraft): List<ApprovedGroup> =
+    draft.approved.sortedWith(compareBy({ it.ssid }, { it.bssid })).map { ApprovedGroup(it.ssid, it.security, listOf(it)) }
+
+/** Manage registry's Blocked cards: one per access point, with its own reason. */
+fun blockedCards(draft: RegistryDraft): List<BlockedGroup> =
+    draft.blocked.sortedWith(compareBy({ it.ssid }, { it.bssid })).map { BlockedGroup(it.ssid, listOf(it.bssid), it.reason) }
+
+/**
+ * Blocked networks grouped by name. Hidden networks have no name to tell them apart, so each hidden access point
+ * gets its own card (and is unblocked on its own).
+ */
 fun blockedGroups(draft: RegistryDraft): List<BlockedGroup> =
-    draft.blocked.groupBy { it.ssid }
-        .map { (ssid, entries) ->
+    draft.blocked.groupBy { if (it.ssid.isEmpty()) "\u0000" + it.bssid else it.ssid }
+        .map { (_, entries) ->
+            val ssid = entries.first().ssid
             val reasons = entries.map { it.reason }.distinct()
             BlockedGroup(ssid, entries.map { it.bssid }.sorted(), if (reasons.size == 1) reasons.single() else "Several reasons")
         }
-        .sortedBy { it.ssid }
+        .sortedWith(compareBy({ it.ssid }, { it.bssids.first() }))
 
 /** What the Manage registry screen shows at the top. */
 data class DraftSummary(
@@ -153,3 +170,36 @@ private fun defaultChannel(band: WifiBand): Int = when (band) {
     WifiBand.GHZ_5 -> 36
     WifiBand.GHZ_6 -> 1
 }
+
+/** A provider as people know it: "Globe Telecoms (AS4775)" from the server's "GLOBE-TELECOM-AS - Globe Telecoms". */
+fun providerName(a: CampusAsn): String {
+    val name = a.name.substringAfter(" - ", a.name).trim()
+    return if (name.isEmpty() || name == "AS${a.asn}") "AS${a.asn}" else "$name (AS${a.asn})"
+}
+
+/** One line of the Internet provider card: an approved network and the providers its connections may use. */
+data class ProviderRow(
+    val ssid: String,
+    val asns: List<CampusAsn>,
+    /** No provider of its own: the list-wide ones (from older lists) apply. */
+    val fromList: Boolean,
+)
+
+/** The providers an approved network's connections may use: its own, else the list-wide ones (older lists). */
+fun providerRow(draft: RegistryDraft, group: ApprovedGroup): ProviderRow {
+    val live = draft.approved.filter { it.ssid == group.ssid && it.security == group.security }.ifEmpty { group.aps }
+    val own = live.flatMap { it.asns }.distinctBy { it.asn }
+    if (own.isNotEmpty()) return ProviderRow(group.ssid, own, fromList = false)
+    val listWide = draft.campusAsns.filter { it.asn != 0 }
+    return ProviderRow(group.ssid, listWide, fromList = listWide.isNotEmpty())
+}
+
+/** Shown until the network's own provider is detected. */
+const val NOT_DETECTED = "Not detected yet"
+
+/**
+ * "Globe Telecoms (AS4775)", or [NOT_DETECTED]. A list-wide provider from older lists still protects the network
+ * when published, but it isn't this Wi-Fi's own, so it isn't shown as one.
+ */
+fun providerLabel(row: ProviderRow): String =
+    if (row.asns.isEmpty() || row.fromList) NOT_DETECTED else row.asns.joinToString { providerName(it) }

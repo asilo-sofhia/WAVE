@@ -147,10 +147,12 @@ class PlacePublisherTest {
         assertTrue(server.uploads.isEmpty())
     }
 
+    /** Clear list publishes an empty list: that's how a place withdraws its networks. */
     @Test
-    fun emptyListIsRefused() = runBlocking {
-        assertEquals(PublishOutcome.NothingToPublish, publisher().publish(draft.copy(approved = emptyList())))
-        assertEquals(0, server.asked)
+    fun emptyListIsPublished() = runBlocking {
+        val outcome = publisher().publish(draft.copy(approved = emptyList(), blocked = emptyList()))
+        assertTrue(outcome.toString(), outcome is PublishOutcome.Answered)
+        assertEquals(1, server.uploads.size)
     }
 
     /** Any other Keystore failure (StrongBox, keystore daemon, invalidated key on Android 12+) is an outcome, never a crash. */
@@ -181,7 +183,6 @@ class PlacePublisherTest {
 
     @Test
     fun prepareRefusesEarly() = runBlocking {
-        assertEquals(PublishOutcome.NothingToPublish, publisher().prepare(draft.copy(approved = emptyList())))
         server.down = true
         assertEquals(PublishOutcome.ServerUnreachable, publisher().prepare(draft))
     }

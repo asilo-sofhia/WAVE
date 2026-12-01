@@ -16,6 +16,8 @@ import com.example.wave.ui.screens.tools.adminApproveTargets
 import com.example.wave.ui.screens.tools.adminBlockTargets
 import com.example.wave.ui.screens.tools.approvalsFor
 import com.example.wave.ui.screens.tools.blockedGroups
+import com.example.wave.ui.screens.tools.blockedCards
+import com.example.wave.ui.screens.tools.approvedCards
 import com.example.wave.ui.screens.tools.approvedGroups
 import com.example.wave.ui.screens.tools.canApprove
 import com.example.wave.ui.screens.tools.draftStatus
@@ -140,5 +142,35 @@ class ManageRegistryStateTest {
         assertEquals(1, blocked.size)
         assertEquals(listOf("6a:00:00:00:00:08", "6a:00:00:00:00:09"), blocked.single().bssids)
         assertEquals("Rogue", blocked.single().reason)
+    }
+
+    /** Manage registry shows one card per access point, even for radios of the same network. */
+    @Test
+    fun manageRegistryHasOneCardPerAccessPoint() {
+        val d = RegistryDraft.empty(1).copy(
+            approved = listOf(
+                ap("d8:42:f7:78:c8:0e", DraftSource.SURVEYED).copy(ssid = "GFiber_8C809"),
+                ap("d8:42:f7:78:c8:0d", DraftSource.SURVEYED).copy(ssid = "GFiber_8C809"),
+            ),
+            blocked = listOf(BlockedAp("6a:00:00:00:00:09", "BSU Free WiFi", "Rogue"), BlockedAp("6a:00:00:00:00:08", "BSU Free WiFi", "Copy")),
+        )
+        assertEquals(listOf(listOf("d8:42:f7:78:c8:0d"), listOf("d8:42:f7:78:c8:0e")), approvedCards(d).map { it.bssids })
+        assertEquals(listOf("Copy", "Rogue"), blockedCards(d).map { it.reason })
+    }
+
+    /** Hidden networks all have the same (empty) name, so each hidden access point is its own card. */
+    @Test
+    fun hiddenBlockedAccessPointsAreSeparate() {
+        val d = RegistryDraft.empty(1).copy(
+            blocked = listOf(
+                BlockedAp("da:42:f7:38:c8:0d", "", "Suspicious hotspot"),
+                BlockedAp("ba:b0:24:d7:e6:da", "", "Not our network"),
+                BlockedAp("6a:00:00:00:00:09", "BSU Free WiFi", "Rogue"),
+            ),
+        )
+        val groups = blockedGroups(d)
+        assertEquals(listOf("", "", "BSU Free WiFi"), groups.map { it.ssid })
+        assertEquals(listOf(listOf("ba:b0:24:d7:e6:da"), listOf("da:42:f7:38:c8:0d")), groups.take(2).map { it.bssids })
+        assertEquals("Not our network", groups.first().reason)
     }
 }

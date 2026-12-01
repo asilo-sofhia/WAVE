@@ -44,8 +44,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.wave.R
+import com.example.wave.ui.components.WaveAlertDialog
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import com.example.wave.ui.theme.Divider
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.IntrinsicSize
 import com.example.wave.data.admin.AdminStatus
 import com.example.wave.data.registryOrNull
 import com.example.wave.di.AppContainer
@@ -92,6 +102,7 @@ fun AdminToolsRoute(
     onOpenRadar: () -> Unit,
     onManageRegistry: () -> Unit,
     onSwitchPlace: () -> Unit,
+    onPublish: () -> Unit = onManageRegistry,
 ) {
     val scope = rememberCoroutineScope() // before any return, so it survives a removal
     val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
@@ -113,6 +124,7 @@ fun AdminToolsRoute(
         onOpenRadar = onOpenRadar,
         onManageRegistry = onManageRegistry,
         onSwitchPlace = onSwitchPlace,
+        onPublish = onPublish,
         onRemoveAdmin = {
             scope.launch {
                 withContext(Dispatchers.IO) { adminAction { container.savedPlaces.remove(session.placeId); null } }
@@ -134,10 +146,33 @@ fun AdminToolsScreen(
     onRemoveAdmin: () -> Unit,
     modifier: Modifier = Modifier,
     onSwitchPlace: () -> Unit = {},
+    onPublish: () -> Unit = onManageRegistry,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
     Column(modifier.fillMaxSize()) {
-        WaveTopBar(title = "Admin tools", onBack = onBack)
+        var menu by remember { mutableStateOf(false) }
+        WaveTopBar(
+            title = "Admin tools",
+            onBack = onBack,
+            actions = {
+                // Place options live in the ⋮ menu so the page only holds the tools.
+                Box {
+                    IconButton(onClick = { menu = true }) {
+                        Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Place options", tint = Navy900)
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Switch or add a place", color = Navy900) },
+                            onClick = { menu = false; onSwitchPlace() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Remove this place", color = Danger) },
+                            onClick = { menu = false; confirmRemove = true },
+                        )
+                    }
+                }
+            },
+        )
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val fullHeight = maxHeight
             Column(
@@ -151,12 +186,6 @@ fun AdminToolsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(Spacing.l)) {
                     WelcomeCard(header)
                     Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
-                        Text(
-                            "Your steps",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
-                            color = Navy900,
-                            modifier = Modifier.padding(start = Spacing.xs).semantics { heading() },
-                        )
                         ToolStep(
                             number = 1,
                             icon = R.drawable.ic_radar,
@@ -169,34 +198,30 @@ fun AdminToolsScreen(
                             icon = R.drawable.ic_shield_lock,
                             title = "Manage registry",
                             body = "Approve your real networks and block copies.",
-                            meta = counts?.let { "${it.approved} approved · ${it.blocked} blocked" },
                             onClick = onManageRegistry,
                         )
                         ToolStep(
                             number = 3,
                             icon = R.drawable.ic_shield_check,
                             title = "Publish your list",
-                            body = "From Manage registry, so WAVE users see your networks as Verified.",
-                            onClick = onManageRegistry,
+                            body = "So WAVE users see your networks as Verified.",
+                            onClick = onPublish,
                         )
                     }
-                }
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    WaveTextButton("Switch or add a place", onClick = onSwitchPlace)
-                    WaveTextButton("Remove this place", onClick = { confirmRemove = true }, color = Danger)
                 }
             }
         }
     }
     if (confirmRemove) {
-        AlertDialog(
+        WaveAlertDialog(
             onDismissRequest = { confirmRemove = false },
-            title = { Text("Remove ${header.placeName} from this phone?") },
-            text = { Text("This deletes its key, ID card and access point list from this phone. Its published list stays on the server.") },
-            confirmButton = {
-                WaveTextButton("Remove", onClick = { confirmRemove = false; onRemoveAdmin() }, color = Danger)
-            },
-            dismissButton = { WaveTextButton("Cancel", onClick = { confirmRemove = false }) },
+            mood = WaveyMood.SAD,
+            title = "Remove ${header.placeName} from this phone?",
+            text = "This deletes its key, ID card and access point list from this phone. Its published list stays on the server.",
+            confirmText = "Remove",
+            onConfirm = { confirmRemove = false; onRemoveAdmin() },
+            dismissText = "Cancel",
+            destructive = true,
         )
     }
 }
@@ -216,7 +241,17 @@ private fun WelcomeCard(header: AdminHeader) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.semantics { heading() },
                 )
-                StatusPill(StatusStyle(VerifiedFg, VerifiedBg, R.drawable.ic_check, "Admin · ${header.placeName}"), compact = true)
+                // Just the place, in a plain green pill (no icon).
+                Text(
+                    header.placeName,
+                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                    color = VerifiedFg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .background(VerifiedBg, RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                )
                 Text(
                     "ID card valid until ${DATE.format(header.validUntil)}",
                     style = MaterialTheme.typography.bodySmall,
@@ -237,44 +272,40 @@ private fun ToolStep(
     onClick: () -> Unit,
     meta: String? = null,
 ) {
-    val shape = RoundedCornerShape(22.dp)
-    WaveCard(Modifier.fillMaxWidth().clip(shape), color = Color.White, shape = shape, padding = 0.dp) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickable(role = Role.Button, onClickLabel = "Open $title", onClick = onClick)
-                .heightIn(min = 88.dp)
-                .padding(Spacing.m)
-                .semantics(mergeDescendants = true) {},
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box {
+    // "Step N" sits above its card, so the card itself only holds the tool.
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            "Step $number",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = Blue700,
+            modifier = Modifier.padding(start = Spacing.xs),
+        )
+        val shape = RoundedCornerShape(22.dp)
+        WaveCard(Modifier.fillMaxWidth().clip(shape), color = Color.White, shape = shape, padding = 0.dp) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button, onClickLabel = "Open $title", onClick = onClick)
+                    .heightIn(min = 88.dp)
+                    .padding(horizontal = Spacing.m, vertical = Spacing.l)
+                    .semantics(mergeDescendants = true) { contentDescription = "Step $number: $title. $body" },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Box(Modifier.size(52.dp).background(BlueTint, RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
                     Icon(painterResource(icon), contentDescription = null, tint = Blue700, modifier = Modifier.size(28.dp))
                 }
-                Box(
-                    Modifier
-                        .align(Alignment.TopStart)
-                        .offset(x = (-6).dp, y = (-6).dp)
-                        .size(22.dp)
-                        .background(Blue700, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("$number", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                Spacer(Modifier.width(Spacing.m))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = Navy900)
+                    Text(body, style = MaterialTheme.typography.bodyMedium, color = Slate600)
+                    if (meta != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(meta, style = MaterialTheme.typography.labelLarge, color = Blue700)
+                    }
                 }
+                Spacer(Modifier.width(Spacing.s))
+                Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = Slate600)
             }
-            Spacer(Modifier.width(Spacing.m))
-            Column(Modifier.weight(1f)) {
-                Text("Step $number", style = MaterialTheme.typography.labelMedium, color = Blue700)
-                Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = Navy900)
-                Text(body, style = MaterialTheme.typography.bodyMedium, color = Slate600)
-                if (meta != null) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(meta, style = MaterialTheme.typography.labelLarge, color = Blue700)
-                }
-            }
-            Spacer(Modifier.width(Spacing.s))
-            Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = Slate600)
         }
     }
 }

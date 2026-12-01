@@ -39,6 +39,11 @@ object RegistryJsonWriter {
                         },
                         indent = "      ",
                     )
+                    // Optional (CONTRACT §2): only written when set, so lists without it keep their exact bytes.
+                    if (n.asns.isNotEmpty()) {
+                        append(",\n      \"asns\": ")
+                        array(n.asns.map { "{ \"asn\": ${it.asn}, \"name\": ${str(it.name)} }" }, indent = "      ")
+                    }
                     append("\n    }")
                 }
             },

@@ -29,6 +29,8 @@ data class DraftAp(
     val rssiMin: Int,
     val rssiMax: Int,
     val source: DraftSource,
+    /** The internet providers detected while connected to this network (CONTRACT §2 networks[].asns). */
+    val asns: List<CampusAsn> = emptyList(),
 )
 
 /**
@@ -42,10 +44,33 @@ data class RegistryDraft(
     val campusAsns: List<CampusAsn>,
     val approved: List<DraftAp>,
     val blocked: List<BlockedAp>,
+    /** [contentKey] of the list as last published from this phone, or null (never published / changed since). */
+    val publishedKey: String? = null,
 ) {
+    /**
+     * A fingerprint of what would be published (approved, blocked, providers), not of the version. Equal to
+     * [publishedKey] = nothing changed since the last publish.
+     */
+    fun contentKey(): String {
+        val text = buildString {
+            approved.sortedBy { it.bssid }.forEach { a ->
+                append("A|${a.bssid}|${a.ssid}|${a.security}|${a.band}|${a.channel}|${a.building}|${a.rssiMin}|${a.rssiMax}|")
+                append(a.asns.sortedBy { it.asn }.joinToString(",") { "${it.asn}" }).append('\n')
+            }
+            blocked.sortedBy { it.bssid }.forEach { b -> append("B|${b.bssid}|${b.ssid}|${b.reason}\n") }
+            campusAsns.filter { it.asn != 0 }.sortedBy { it.asn }.forEach { append("C|${it.asn}\n") }
+        }
+        return java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    /** True when this list is exactly what was last published from this phone. */
+    val isPublished: Boolean get() = publishedKey != null && publishedKey == contentKey()
+
     /** Adds or replaces these access points (same BSSID = replaced) and takes them off the block list. */
     fun approve(aps: List<DraftAp>): RegistryDraft {
         val ok = aps.filter { SecurityMapping.toContract(it.security) != null } // WEP etc. can't be in the registry
+            // A radio added to a network that already has its provider gets that provider too.
+            .map { ap -> if (ap.asns.isNotEmpty()) ap else ap.copy(asns = networkAsns(ap.ssid, ap.security)) }
         val bssids = ok.map { it.bssid }.toSet()
         return copy(
             approved = approved.filterNot { it.bssid in bssids } + ok,
@@ -80,6 +105,25 @@ data class RegistryDraft(
         approved = approved.map { if (it.bssid in bssids) it.copy(building = building.trim()) else it },
     )
 
+    /** True when [bssid] is an approved access point whose network has no provider of its own yet. */
+    fun needsProvider(bssid: String): Boolean {
+        val ap = approved.firstOrNull { it.bssid == bssid.lowercase() } ?: return false
+        return networkAsns(ap.ssid, ap.security).none { it.asn != 0 }
+    }
+
+    /** The providers set for this approved network (all its radios), or empty. */
+    fun networkAsns(ssid: String, security: SecurityType): List<CampusAsn> =
+        approved.filter { it.ssid == ssid && it.security == security }.flatMap { it.asns }.distinctBy { it.asn }
+
+    /**
+     * Sets the internet provider of the approved network that has access point [bssid] (all its radios). Replaces
+     * the earlier one. Null when [bssid] isn't approved. (Auto-detect only calls it when [needsProvider].)
+     */
+    fun withNetworkAsn(bssid: String, asn: CampusAsn): RegistryDraft? {
+        val ap = approved.firstOrNull { it.bssid == bssid.lowercase() } ?: return null
+        return copy(approved = approved.map { if (it.ssid == ap.ssid && it.security == ap.security) it.copy(asns = listOf(asn)) else it })
+    }
+
     /** Adds the campus provider; the "measure on campus" placeholder (ASN 0) goes away. */
     fun withCampusAsn(asn: CampusAsn): RegistryDraft {
         val real = campusAsns.filter { it.asn != 0 }
@@ -96,6 +140,7 @@ data class RegistryDraft(
                     ssid = key.first,
                     security = key.second,
                     aps = aps.sortedBy { it.bssid }.map { RegistryAp(it.bssid, it.band, it.channel, it.building, it.rssiMin, it.rssiMax) },
+                    asns = aps.flatMap { it.asns }.distinctBy { it.asn }.sortedBy { it.asn },
                 )
             }
             .sortedWith(compareBy({ it.ssid }, { SecurityMapping.toContract(it.security) }))

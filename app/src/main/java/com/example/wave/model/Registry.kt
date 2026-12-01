@@ -32,6 +32,11 @@ data class RegistryNetwork(
     val ssid: String,
     val security: SecurityType,
     val aps: List<RegistryAp>,
+    /**
+     * This network's own internet providers (CONTRACT §2, optional). Empty = the list's [Registry.campusAsns]
+     * apply. Lets the exit-path check accept only this network's provider, not every provider in the list.
+     */
+    val asns: List<CampusAsn> = emptyList(),
 )
 
 data class RegistryAp(

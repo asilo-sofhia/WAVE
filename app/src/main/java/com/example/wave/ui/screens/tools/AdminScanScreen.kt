@@ -21,6 +21,27 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.wave.R
+import com.example.wave.ui.components.WaveAlertDialog
+import androidx.compose.runtime.LaunchedEffect
+import com.example.wave.ui.theme.Divider
+import com.example.wave.ui.theme.Blue700
+import com.example.wave.ui.theme.Danger
+import com.example.wave.ui.components.WaveTextButton
+import com.example.wave.ui.components.Wavey
+import com.example.wave.model.WaveyMood
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.background
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.admin.RegistryDraft
 import com.example.wave.data.admin.RegistryDraftStore
@@ -116,14 +137,25 @@ class AdminScanViewModel(
         }
     }
 
-    fun block() {
+    fun block(reason: String) {
         val store = draftStore ?: return
         val loaded = state.value as? AdminScanUiState.Loaded ?: return
         val targets = adminBlockTargets(reviewAps(loaded.accessPoints, tracker::range))
         val name = loaded.network.ssid.takeUnless { it == RegistryClassifier.HIDDEN_NAME }.orEmpty()
         viewModelScope.launch {
-            store.update { d -> targets.fold(d) { acc, b -> acc.block(b, name, "Blocked on the admin scan") } }
+            store.update { d -> targets.fold(d) { acc, b -> acc.block(b, name, reason) } }
             message.value = "Blocked ${targets.size} access point${if (targets.size == 1) "" else "s"}. It's in Manage registry."
+        }
+    }
+
+    /** Takes the network's radios off the block list (it becomes New again). */
+    fun unblock() {
+        val store = draftStore ?: return
+        val loaded = state.value as? AdminScanUiState.Loaded ?: return
+        val targets = adminBlockTargets(reviewAps(loaded.accessPoints, tracker::range))
+        viewModelScope.launch {
+            store.update { it.removeAll(targets) }
+            message.value = "Unblocked ${targets.size} access point${if (targets.size == 1) "" else "s"}."
         }
     }
 
@@ -155,7 +187,7 @@ fun AdminScanRoute(
     val state by vm.state.collectAsStateWithLifecycle()
     val label = placeHeader(saved.activeStatus())
     val shown = (state as? AdminScanUiState.Loaded)?.copy(placeLabel = label) ?: state
-    AdminScanScreen(shown, onBack, onApprove = vm::approve, onBlock = vm::block, onOpenNetwork = onOpenNetwork, onViewDetails = onViewDetails)
+    AdminScanScreen(shown, onBack, onApprove = vm::approve, onBlock = vm::block, onUnblock = vm::unblock, onOpenNetwork = onOpenNetwork, onViewDetails = onViewDetails)
 }
 
 // ---- Screen ----
@@ -165,10 +197,11 @@ fun AdminScanScreen(
     state: AdminScanUiState,
     onBack: () -> Unit,
     onApprove: () -> Unit,
-    onBlock: () -> Unit,
+    onBlock: (reason: String) -> Unit,
     modifier: Modifier = Modifier,
     onOpenNetwork: (bssid: String) -> Unit = {},
     onViewDetails: (AdminTab) -> Unit = {},
+    onUnblock: () -> Unit = {},
 ) {
     WaveScreen(title = "Admin Scan", onBack = onBack, modifier = modifier) {
         when (state) {
@@ -176,7 +209,7 @@ fun AdminScanScreen(
                 Text("This network is no longer in range. Scan again to see what's nearby.", style = MaterialTheme.typography.bodyLarge, color = Slate600)
                 PrimaryButton("Back to Wi-Fi radar", onClick = onBack)
             }
-            is AdminScanUiState.Loaded -> Loaded(state, onApprove, onBlock, onOpenNetwork, onViewDetails)
+            is AdminScanUiState.Loaded -> Loaded(state, onApprove, onBlock, onOpenNetwork, onViewDetails, onUnblock)
         }
     }
 }
@@ -185,9 +218,10 @@ fun AdminScanScreen(
 private fun Loaded(
     state: AdminScanUiState.Loaded,
     onApprove: () -> Unit,
-    onBlock: () -> Unit,
+    onBlock: (reason: String) -> Unit,
     onOpenNetwork: (String) -> Unit,
     onViewDetails: (AdminTab) -> Unit,
+    onUnblock: () -> Unit,
 ) {
     val network = state.network
     val rows = reviewAps(state.accessPoints) { null }
@@ -197,31 +231,137 @@ private fun Loaded(
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(network.ssid, style = MaterialTheme.typography.headlineSmall, color = Navy900, modifier = Modifier.weight(1f).semantics { heading() })
         Spacer(Modifier.width(Spacing.s))
-        StatusPill(status.style())
+        if (status == DraftStatus.NEW) {
+            // "New" is plain text in its amber pill (no "?" icon).
+            val style = status.style()
+            Text(
+                style.label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = style.fg,
+                modifier = Modifier.background(style.bg, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        } else {
+            StatusPill(status.style())
+        }
     }
-    state.placeLabel?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = Slate600) }
 
     network.connection?.let { ConnectionCard(it) }
     NetworkMetricsCard(network)
     AccessPointsCard(network, state.accessPoints, onOpen = onOpenNetwork)
 
     val canApproveNow = canApprove(network) && adminApproveTargets(rows).isNotEmpty()
+    // Approve, Block and Unblock all ask first (with Wavey), since they change what every WAVE user sees once published.
+    // The action is the status it leads to: APPROVED, BLOCKED, or NEW (= Unblock).
+    var confirming by rememberSaveable { mutableStateOf<DraftStatus?>(null) }
+    // After confirming: the action waiting to be saved, then shown as "done" once the list really has it.
+    var awaiting by rememberSaveable { mutableStateOf<DraftStatus?>(null) }
+    var done by rememberSaveable { mutableStateOf<DraftStatus?>(null) }
+    // Block asks why after "Block this network?", and only then blocks.
+    var askReason by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(status, awaiting) {
+        if (awaiting != null && status == awaiting) {
+            done = awaiting
+            awaiting = null
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.s), modifier = Modifier.fillMaxWidth().padding(top = Spacing.s)) {
         // Already decided: show the decision with a way to see it in Manage registry, instead of the button.
         if (status == DraftStatus.APPROVED) {
-            PrimaryButton("Approved · View details", onClick = { onViewDetails(AdminTab.APPROVED) }, icon = R.drawable.ic_check)
+            PrimaryButton("View details", onClick = { onViewDetails(AdminTab.APPROVED) })
+        } else if (status == DraftStatus.BLOCKED) {
+            // Already blocked: undo it here instead of approving (Approve instead is in Manage registry).
+            PrimaryButton("Unblock", onClick = { confirming = DraftStatus.NEW }, enabled = state.draft != null)
         } else {
-            PrimaryButton("Approve", onClick = onApprove, enabled = state.draft != null && canApproveNow, icon = R.drawable.ic_check)
+            PrimaryButton("Approve", onClick = { confirming = DraftStatus.APPROVED }, enabled = state.draft != null && canApproveNow)
         }
         if (status == DraftStatus.BLOCKED) {
-            SecondaryButton("Blocked · View details", onClick = { onViewDetails(AdminTab.BLOCKED) }, icon = R.drawable.ic_warning)
+            SecondaryButton("View details", onClick = { onViewDetails(AdminTab.BLOCKED) })
         } else {
-            SecondaryButton("Block", onClick = onBlock, enabled = state.draft != null, icon = R.drawable.ic_warning)
+            BlockButton(onClick = { confirming = DraftStatus.BLOCKED }, enabled = state.draft != null)
         }
         if (status == DraftStatus.NEW) approveNote(network, rows)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Slate600) }
         state.message?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Navy900) }
         state.lockedReason?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Navy900) }
         if (state.draft == null && state.lockedReason == null) CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+    }
+    confirming?.let { action ->
+        WaveAlertDialog(
+            onDismissRequest = { confirming = null },
+            mood = when (action) {
+                DraftStatus.APPROVED -> WaveyMood.HAPPY
+                DraftStatus.BLOCKED -> WaveyMood.UNCOMFORTABLE
+                DraftStatus.NEW -> WaveyMood.NORMAL
+            },
+            title = when (action) {
+                DraftStatus.APPROVED -> "Approve this network?"
+                DraftStatus.BLOCKED -> "Block this network?"
+                DraftStatus.NEW -> "Unblock ${network.ssid}?"
+            },
+            text = when (action) {
+                DraftStatus.APPROVED -> "Are you sure ${network.ssid} is your place's real network? Once you publish your list, WAVE users will see it as Verified."
+                DraftStatus.BLOCKED -> "Are you sure you want to block ${network.ssid}? Once you publish your list, WAVE users will be warned that it may be fake."
+                DraftStatus.NEW -> "Once you publish your list, WAVE users will no longer be warned about it."
+            },
+            confirmText = when (action) {
+                DraftStatus.APPROVED -> "Approve"
+                DraftStatus.BLOCKED -> "Block"
+                DraftStatus.NEW -> "Unblock"
+            },
+            onConfirm = {
+                confirming = null
+                when (action) {
+                    DraftStatus.APPROVED -> { awaiting = action; onApprove() }
+                    DraftStatus.BLOCKED -> askReason = true
+                    DraftStatus.NEW -> { awaiting = action; onUnblock() }
+                }
+            },
+            dismissText = "Cancel",
+            destructive = action == DraftStatus.BLOCKED,
+        )
+    }
+    if (askReason) {
+        BlockReasonDialog(
+            networkName = network.ssid,
+            onDismiss = { askReason = false },
+            onBlock = { reason ->
+                askReason = false
+                awaiting = DraftStatus.BLOCKED
+                onBlock(reason)
+            },
+        )
+    }
+    done?.let { action ->
+        WaveAlertDialog(
+            onDismissRequest = { done = null },
+            mood = if (action == DraftStatus.APPROVED) WaveyMood.HAPPY else WaveyMood.NORMAL,
+            title = when (action) {
+                DraftStatus.APPROVED -> "Network approved"
+                DraftStatus.BLOCKED -> "Network blocked"
+                DraftStatus.NEW -> "Network unblocked"
+            },
+            text = when (action) {
+                DraftStatus.APPROVED -> "${network.ssid} is now in Manage registry. Publish your list so WAVE users see it as Verified."
+                DraftStatus.BLOCKED -> "It's now in Manage registry. Publish your list so WAVE users are warned about it."
+                DraftStatus.NEW -> "${network.ssid} is off your Blocked list. Publish your list so WAVE users stop seeing the warning."
+            },
+            confirmText = "OK",
+            onConfirm = { done = null },
+        )
+    }
+}
+
+/** Block: a white button with red text and a red outline, so it reads as the risky choice next to Approve. */
+@Composable
+private fun BlockButton(onClick: () -> Unit, enabled: Boolean) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(50),
+        border = BorderStroke(1.5.dp, if (enabled) Danger else Divider),
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = Color.White, contentColor = Danger),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+    ) {
+        Text("Block", style = MaterialTheme.typography.labelLarge)
     }
 }
 

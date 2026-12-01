@@ -50,14 +50,35 @@ fun mergeRegistries(campus: Registry?, places: List<Registry>): Registry? {
 }
 
 /**
- * For the exit-path check: each listed access point -> the real campus ASNs (not the 0 placeholder) of the
- * list(s) that hold it. Pure.
+ * For the exit-path check: each listed access point -> the real ASNs (not the 0 placeholder) it may exit through.
+ * A network's own providers when it has them, else its list's campus_asns. Pure.
  */
 fun asnsByBssid(campus: Registry?, places: List<Registry>): Map<String, Set<Int>> {
     val out = HashMap<String, MutableSet<Int>>()
     for (r in listOfNotNull(campus) + places) {
-        val asns = r.campusAsns.map { it.asn }.filter { it != 0 }
-        for (n in r.networks) for (ap in n.aps) out.getOrPut(ap.bssid) { mutableSetOf() } += asns
+        val listAsns = r.campusAsns.map { it.asn }.filter { it != 0 }
+        for (n in r.networks) {
+            val own = n.asns.map { it.asn }.filter { it != 0 }
+            val asns = own.ifEmpty { listAsns }
+            for (ap in n.aps) out.getOrPut(ap.bssid) { mutableSetOf() } += asns
+        }
+    }
+    return out
+}
+
+/** The campus list's name when it is the one blocking an access point. */
+const val CAMPUS_LIST_NAME = "WAVE"
+
+/**
+ * Who blocks each access point: [CAMPUS_LIST_NAME] for the campus list, else the place's name, in list order.
+ * Same rule as [mergeRegistries]: an access point some list approves isn't blocked, so it has no entry. Pure.
+ */
+fun blockersByBssid(campus: Registry?, places: List<PlaceList>): Map<String, List<String>> {
+    val approved = (listOfNotNull(campus) + places.map { it.registry }).flatMap { r -> r.networks.flatMap { n -> n.aps.map { it.bssid } } }.toSet()
+    val out = LinkedHashMap<String, MutableList<String>>()
+    campus?.blocked?.forEach { b -> if (b.bssid !in approved) out.getOrPut(b.bssid) { mutableListOf() } += CAMPUS_LIST_NAME }
+    for (p in places) for (b in p.registry.blocked) {
+        if (b.bssid !in approved) out.getOrPut(b.bssid) { mutableListOf() }.let { if (p.placeName !in it) it += p.placeName }
     }
     return out
 }
@@ -74,6 +95,10 @@ class CombinedRegistryRepository(
 ) : RegistryRepository {
 
     @Volatile private var asns: Map<String, Set<Int>> = emptyMap()
+    @Volatile private var blockers: Map<String, List<String>> = emptyMap()
+
+    /** The lists blocking [bssid] by name (a place's name, or "WAVE" for the campus list); empty when none. */
+    fun blockedBy(bssid: String): List<String> = blockers[bssid.lowercase()].orEmpty()
 
     /** The real ASNs of the list(s) holding [bssid] (for the exit-path check). */
     fun asnsFor(bssid: String): Set<Int> = asns[bssid].orEmpty()
@@ -90,6 +115,7 @@ class CombinedRegistryRepository(
     private fun combined(c: RegistryState, p: Map<String, PlaceList>): RegistryState {
         val placeRegs = p.toSortedMap().values.map { it.registry }
         asns = asnsByBssid(c.registryOrNull, placeRegs)
+        blockers = blockersByBssid(c.registryOrNull, p.toSortedMap().values.toList())
         val merged = mergeRegistries(c.registryOrNull, placeRegs) ?: return c
         return if (c is RegistryState.Stale) RegistryState.Stale(merged) else RegistryState.Ready(merged)
     }

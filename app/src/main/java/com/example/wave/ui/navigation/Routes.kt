@@ -21,12 +21,23 @@ object Routes {
     const val SECURITY_ALERTS = "securityalerts"
     /** Manage registry's gate: become a place admin. [ARG_CERT] = an ID card just scanned, to install. */
     const val ARG_CERT = "cert"
-    const val ADMIN_ACCESS = "adminaccess?$ARG_CERT={$ARG_CERT}"
-    fun adminAccess(cert: String? = null) = if (cert == null) "adminaccess" else "adminaccess?$ARG_CERT=${Uri.encode(cert)}"
+    /** true: open the registration form for a new place, even when places are saved. */
+    const val ARG_ADD = "add"
+    const val ADMIN_ACCESS = "adminaccess?$ARG_CERT={$ARG_CERT}&$ARG_ADD={$ARG_ADD}"
+    fun adminAccess(cert: String? = null, add: Boolean = false): String {
+        val args = listOfNotNull(cert?.let { "$ARG_CERT=${Uri.encode(it)}" }, if (add) "$ARG_ADD=true" else null)
+        return if (args.isEmpty()) "adminaccess" else "adminaccess?" + args.joinToString("&")
+    }
+
+    /** The places and requests saved on this phone, after the Admin access intro. */
+    const val ADMIN_PLACES = "adminplaces"
     /** Manage registry: the admin's Approved and Blocked lists (after the admin gate), optionally on one tab. */
     const val ARG_TAB = "tab"
     const val SURVEY = "survey?$ARG_TAB={$ARG_TAB}"
     fun survey(tab: AdminTab? = null) = if (tab == null) "survey" else "survey?$ARG_TAB=${tab.name}"
+
+    /** Publish: what will be published, then Publish (or Save list for publishing). */
+    const val PUBLISH = "publish"
 
     const val ARG_BSSID = "bssid"
     const val DETAIL = "detail/{$ARG_BSSID}"

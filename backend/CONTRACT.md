@@ -63,10 +63,11 @@ The app verifies the **raw downloaded bytes** first and only then parses JSON. N
 | `version` | int ≥ 1 | Goes up every time the registry is re-signed. **The app rejects a registry whose version is lower than its cached one** (stops rollback to an old list). |
 | `key_id` | string | Which key signed it. Must match the `.sig` file's key. |
 | `issued_at` / `expires_at` | ISO-8601 UTC | App treats an expired registry as stale: still usable offline, but shows "registry out of date" and tries to re-sync. |
-| `campus_asns` | list | ASNs the campus traffic legitimately exits through. Filled after the campus visit. |
+| `campus_asns` | list | ASNs the campus traffic legitimately exits through. Filled after the campus visit. Used for networks without their own `asns`. |
 | `blocked` | list, **optional** | Access points the campus admin marked as **not theirs** (`bssid` lowercase, `ssid` as seen, `reason`). Phones show them as **Warning: "Blocked by campus admin"**, whatever name they use. A BSSID can't be both in `blocked` and in `networks[].aps`. Missing = empty. |
 | `networks[].ssid` | string | Exact SSID, case-sensitive. |
 | `networks[].security` | enum | `OPEN`, `WPA2-PSK`, `WPA3-SAE`, `WPA2-WPA3` (transition mode). |
+| `networks[].asns` | list, **optional** | This network's own internet providers (`{ "asn", "name" }`, asn > 0). When set, the exit-path check accepts **only these** for its access points; missing or empty = the list's `campus_asns` apply. Older apps ignore it. |
 | `aps[].bssid` | string | Lowercase, colon-separated `xx:xx:xx:xx:xx:xx`. One entry **per radio** (a dual-band AP has two). |
 | `aps[].band` | enum | `2.4GHz`, `5GHz`, `6GHz`. |
 | `aps[].channel` | int | Channel seen during the survey. Informational. |
@@ -293,7 +294,7 @@ A place registry is a §2 registry plus `"place_id"`. Its `key_id` is the signin
 ```
 
 **A package is valid only if all of these hold, checked in this order:**
-1. The registry is a valid §2 registry with a `place_id`. Otherwise `MALFORMED`.
+1. The registry is a valid §2 registry with a `place_id`. Otherwise `MALFORMED`. Unlike the campus registry, a place registry's `networks` **may be empty**: a place that clears its list publishes one with no networks (and no `blocked`) to withdraw them, or one with only `blocked` entries. (App versions before this change reject an empty place list and keep their last copy.)
 2. The certificate is `VALID` (§6) **at the registry's `issued_at`**, and the registry's `expires_at` is not later than the certificate's. Otherwise its result, or `EXPIRED`. Without the second part, an admin whose certificate expired could keep publishing by backdating `issued_at`.
 3. The certificate's, the package's and the registry's `place_id` are the same. Otherwise `WRONG_PLACE`.
 4. The registry's `key_id` equals the certificate's `cert_id`. Otherwise `MALFORMED`.

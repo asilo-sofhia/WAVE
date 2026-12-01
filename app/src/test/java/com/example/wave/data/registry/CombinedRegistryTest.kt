@@ -154,6 +154,26 @@ class CombinedRegistryTest {
         assertEquals(emptySet<Int>(), byBssid["00:00:5e:00:53:02"])
     }
 
+    /** Library = Globe, Canteen = PLDT: each network accepts only its own provider; others fall back to the list's. */
+    @Test
+    fun networkProvidersBeatTheListWideOnes() {
+        val byBssid = asnsByBssid(
+            reg(
+                1,
+                listOf(
+                    net("Library", "00:00:5e:00:53:01").copy(asns = listOf(CampusAsn(4775, "Globe"))),
+                    net("Canteen", "00:00:5e:00:53:02").copy(asns = listOf(CampusAsn(9299, "PLDT"))),
+                    net("Gym", "00:00:5e:00:53:03"),
+                ),
+                asns = listOf(CampusAsn(4775, "Globe"), CampusAsn(9299, "PLDT")),
+            ),
+            emptyList(),
+        )
+        assertEquals(setOf(4775), byBssid["00:00:5e:00:53:01"])
+        assertEquals(setOf(9299), byBssid["00:00:5e:00:53:02"])
+        assertEquals(setOf(4775, 9299), byBssid["00:00:5e:00:53:03"])
+    }
+
     @Test
     fun classifierVerifiesAPlaceNetwork() {
         val merged = mergeRegistries(null, listOf(reg(1, listOf(net("SM-WiFi", "00:00:5e:00:53:02")))))
@@ -166,5 +186,17 @@ class CombinedRegistryTest {
         val classifier = RegistryClassifier()
         assertEquals(Verdict.VERIFIED, classifier.classify(obs("00:00:5e:00:53:02"), merged).verdict)
         assertEquals(Verdict.WARNING, classifier.classify(obs("00:00:5e:00:53:66"), merged).verdict)
+    }
+
+    /** The Wi-Fi radar names who blocked an access point: "WAVE" for the campus list, else the place. */
+    @Test
+    fun namesWhoBlocksEachAccessPoint() {
+        val campus = reg(1, blocked = listOf(BlockedAp("00:00:5e:00:53:a1", "X", "fake")))
+        val placeA = PlaceList("a", "Place A", reg(1, blocked = listOf(BlockedAp("00:00:5e:00:53:a1", "X", "fake"), BlockedAp("00:00:5e:00:53:b2", "Y", "fake"))), "{}")
+        // Place B approves b2, so nobody blocks it (same rule as the merge).
+        val placeB = PlaceList("b", "Place B", reg(1, listOf(net("Y", "00:00:5e:00:53:b2"))), "{}")
+        val by = blockersByBssid(campus, listOf(placeA, placeB))
+        assertEquals(listOf("WAVE", "Place A"), by["00:00:5e:00:53:a1"])
+        assertNull(by["00:00:5e:00:53:b2"])
     }
 }

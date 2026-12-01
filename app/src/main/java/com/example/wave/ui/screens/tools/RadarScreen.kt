@@ -65,6 +65,20 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.wave.R
+import com.example.wave.model.WarningReason
+import com.example.wave.data.RegistryState
+import kotlinx.coroutines.flow.drop
+import com.example.wave.data.registryOrNull
+import com.example.wave.model.Verdict
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
 import com.example.wave.data.LocationPermissionGate
 import com.example.wave.data.ScanRepository
 import com.example.wave.data.fake.FakeFixtures
@@ -100,18 +114,26 @@ sealed interface RadarUiState {
     data object Loading : RadarUiState
     data object NeedsPermission : RadarUiState
 
-    /** One entry per network (a router's radios are merged), strongest first. */
-    data class Loaded(val networks: List<NetworkUi>) : RadarUiState
+    /**
+     * One entry per network (a router's radios are merged), strongest first. [radios]: each entry's BSSID -> the
+     * BSSIDs of all its radios, to tell whether the admin approved or blocked the network.
+     */
+    data class Loaded(val networks: List<NetworkUi>, val radios: Map<String, List<String>> = emptyMap()) : RadarUiState
 }
 
-class RadarViewModel(private val repo: ScanRepository, permission: LocationPermissionGate) : ViewModel() {
-    private val networks = MutableStateFlow<List<NetworkUi>?>(null)
+class RadarViewModel(
+    private val repo: ScanRepository,
+    permission: LocationPermissionGate,
+    /** The trusted lists: when they change (e.g. a list was just published), the dots are checked again. */
+    registry: StateFlow<RegistryState>? = null,
+) : ViewModel() {
+    private val networks = MutableStateFlow<RadarUiState.Loaded?>(null)
 
-    val state: StateFlow<RadarUiState> = combine(permission.granted, networks) { granted, list ->
+    val state: StateFlow<RadarUiState> = combine(permission.granted, networks) { granted, loaded ->
         when {
             !granted -> RadarUiState.NeedsPermission
-            list == null -> RadarUiState.Loading
-            else -> RadarUiState.Loaded(list)
+            loaded == null -> RadarUiState.Loading
+            else -> loaded
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), RadarUiState.Loading)
 
@@ -119,10 +141,19 @@ class RadarViewModel(private val repo: ScanRepository, permission: LocationPermi
         viewModelScope.launch {
             permission.granted.collect { granted -> if (granted && networks.value == null) scan() }
         }
+        if (registry != null) {
+            viewModelScope.launch {
+                registry.drop(1).collect { if (networks.value != null) scan() }
+            }
+        }
     }
 
     private fun scan() = viewModelScope.launch {
-        networks.value = groupRows(repo.scanNearby().networks).map { it.network }.sortedByDescending { it.signal }
+        val rows = groupRows(repo.scanNearby().networks).sortedByDescending { it.network.signal }
+        networks.value = RadarUiState.Loaded(
+            rows.map { it.network },
+            rows.associate { row -> row.network.bssid to row.accessPoints.map { it.bssid } },
+        )
     }
 }
 
@@ -135,9 +166,23 @@ fun RadarRoute(
     onOpenNetwork: (bssid: String) -> Unit,
     onNeedPermission: () -> Unit,
 ) {
-    val vm = waveViewModel { RadarViewModel(container.scanRepository, container.locationPermission) }
+    val vm = waveViewModel { RadarViewModel(container.scanRepository, container.locationPermission, container.registryRepository.state) }
     val state by vm.state.collectAsStateWithLifecycle()
-    RadarScreen(state, onBack, onOpenNetwork, onNeedPermission)
+    // The logged-in place's list (as Manage registry and Admin Scan read it); only read here.
+    val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
+    val list = saved.activeId?.let { container.savedPlaces.session(it) }?.draft
+    val draftFlow = remember(list) { list?.draft ?: MutableStateFlow(null) }
+    val draft by draftFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(list) {
+        if (list != null && list.draft.value == null) {
+            runCatching { list.load(container.registryRepository.state.value.registryOrNull) }
+        }
+    }
+    val loaded = state as? RadarUiState.Loaded
+    val decisions = loaded?.networks.orEmpty().associate { n ->
+        n.bssid to draftStatus(draft, loaded?.radios?.get(n.bssid) ?: listOf(n.bssid))
+    }
+    RadarScreen(state, onBack, onOpenNetwork, onNeedPermission, decisions = decisions, blockedBy = container.blockedBy)
 }
 
 // ---- Screen ----
@@ -149,7 +194,13 @@ fun RadarScreen(
     onOpenNetwork: (bssid: String) -> Unit,
     onNeedPermission: () -> Unit,
     modifier: Modifier = Modifier,
+    /** The admin's decision per network (by its BSSID in the list): Approved / Blocked show as pills. */
+    decisions: Map<String, DraftStatus> = emptyMap(),
+    /** Which lists block an access point, by name ("WAVE" for the campus list). */
+    blockedBy: (bssid: String) -> List<String> = { emptyList() },
 ) {
+    // The dot the admin tapped: its name shows under the radar and its row is outlined.
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
     Column(modifier.fillMaxSize()) {
         WaveTopBar(title = "Wi-Fi radar", onBack = onBack)
         Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = Spacing.gutter)) {
@@ -157,15 +208,40 @@ fun RadarScreen(
             Radar(
                 networks = networks,
                 scanning = state == RadarUiState.Loading,
+                selected = selected,
+                onTapDot = { bssid -> selected = if (selected == bssid) null else bssid },
                 modifier = Modifier.fillMaxWidth(0.82f).align(Alignment.CenterHorizontally),
             )
-            Text(
-                "Inner rings show stronger signals",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Slate600,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(top = Spacing.s, bottom = Spacing.l),
-            )
+            val picked = networks.firstOrNull { it.bssid == selected }
+            if (picked != null) {
+                // Which network the tapped dot is.
+                Row(
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = Spacing.s)
+                        .background(Color.White, WaveShapes.pill)
+                        .padding(horizontal = Spacing.m, vertical = 6.dp)
+                        .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(10.dp).background(dotColor(picked.verdict), CircleShape))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "${picked.ssid} · ${verdictLabel(picked, decisions[picked.bssid] ?: DraftStatus.NEW, blockedBy(picked.bssid))} · ${picked.signal} dBm",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Navy900,
+                    )
+                }
+            } else {
+                Text(
+                    "Inner rings show stronger signals. Tap a dot to see its network.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Slate600,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(top = Spacing.s),
+                )
+            }
+            Legend(Modifier.align(Alignment.CenterHorizontally).padding(top = Spacing.s, bottom = Spacing.l))
             when (state) {
                 RadarUiState.NeedsPermission -> WaveCard(Modifier.fillMaxWidth()) {
                     Text(
@@ -192,7 +268,15 @@ fun RadarScreen(
                         verticalArrangement = Arrangement.spacedBy(Spacing.s),
                         contentPadding = PaddingValues(bottom = Spacing.l),
                     ) {
-                        items(networks, key = { it.bssid }) { n -> RadarRow(n, onScan = { onOpenNetwork(n.bssid) }) }
+                        items(networks, key = { it.bssid }) { n ->
+                            RadarRow(
+                                n,
+                                decision = decisions[n.bssid] ?: DraftStatus.NEW,
+                                highlighted = n.bssid == selected,
+                                blockedBy = blockedBy(n.bssid),
+                                onScan = { onOpenNetwork(n.bssid) },
+                            )
+                        }
                     }
                 }
             }
@@ -205,7 +289,13 @@ fun RadarScreen(
  * signal, the closer to the centre. The angle is fixed per access point so dots don't jump between scans.
  */
 @Composable
-private fun Radar(networks: List<NetworkUi>, scanning: Boolean, modifier: Modifier = Modifier) {
+private fun Radar(
+    networks: List<NetworkUi>,
+    scanning: Boolean,
+    modifier: Modifier = Modifier,
+    selected: String? = null,
+    onTapDot: (bssid: String) -> Unit = {},
+) {
     val sweep = rememberSweepAngle()
     BoxWithConstraints(
         modifier
@@ -216,7 +306,24 @@ private fun Radar(networks: List<NetworkUi>, scanning: Boolean, modifier: Modifi
         contentAlignment = Alignment.Center,
     ) {
         val centre = maxWidth * 0.22f
-        Canvas(Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(networks) {
+                    // The nearest dot within a finger's reach (24dp) of the tap.
+                    detectTapGestures { tap ->
+                        val r = size.width.coerceAtMost(size.height) / 2f
+                        val c = Offset(size.width / 2f, size.height / 2f)
+                        val reach = with(density) { 24.dp.toPx() }
+                        networks
+                            .map { it to dotPosition(it, r, c) }
+                            .minByOrNull { (_, p) -> (p - tap).getDistance() }
+                            ?.takeIf { (_, p) -> (p - tap).getDistance() <= reach }
+                            ?.let { (n, _) -> onTapDot(n.bssid) }
+                    }
+                },
+        ) {
             val r = size.minDimension / 2f
             val c = Offset(size.width / 2f, size.height / 2f)
             drawCircle(Color.White.copy(alpha = 0.55f), r, c)
@@ -240,13 +347,13 @@ private fun Radar(networks: List<NetworkUi>, scanning: Boolean, modifier: Modifi
                 drawCircle(BrandIcon.copy(alpha = if (f == 1f) 0.9f else 0.55f), r * f - 1.dp.toPx(), c, style = Stroke(width = 1.5.dp.toPx()))
             }
             networks.forEach { n ->
-                // -30 dBm (very strong) sits just outside the phone; -90 dBm on the outer ring.
-                val strength = ((-n.signal - 30) / 60f).coerceIn(0f, 1f)
-                val dist = r * (0.30f + 0.66f * strength)
-                val angle = Math.toRadians(((n.bssid.hashCode() and 0x7fffffff) % 360).toDouble())
-                val p = Offset(c.x + dist * Math.cos(angle).toFloat(), c.y + dist * Math.sin(angle).toFloat())
+                val p = dotPosition(n, r, c)
+                if (n.bssid == selected) {
+                    drawCircle(Blue700.copy(alpha = 0.18f), 14.dp.toPx(), p)
+                    drawCircle(Blue700, 11.dp.toPx(), p, style = Stroke(width = 2.dp.toPx()))
+                }
                 drawCircle(Color.White, 7.dp.toPx(), p)
-                drawCircle(n.verdict.style().fg, 5.dp.toPx(), p)
+                drawCircle(dotColor(n.verdict), 5.dp.toPx(), p)
             }
         }
         Box(
@@ -258,6 +365,58 @@ private fun Radar(networks: List<NetworkUi>, scanning: Boolean, modifier: Modifi
             contentAlignment = Alignment.Center,
         ) {
             Icon(painterResource(R.drawable.ic_phone), contentDescription = null, tint = Blue700, modifier = Modifier.size(centre * 0.5f))
+        }
+    }
+}
+
+/** Where a network's dot sits: -30 dBm (very strong) just outside the phone, -90 dBm on the outer ring; the angle
+ * is fixed per access point so dots don't jump between scans. */
+private fun dotPosition(n: NetworkUi, r: Float, c: Offset): Offset {
+    val strength = ((-n.signal - 30) / 60f).coerceIn(0f, 1f)
+    val dist = r * (0.30f + 0.66f * strength)
+    val angle = Math.toRadians(((n.bssid.hashCode() and 0x7fffffff) % 360).toDouble())
+    return Offset(c.x + dist * Math.cos(angle).toFloat(), c.y + dist * Math.sin(angle).toFloat())
+}
+
+/**
+ * The network's one label: what WAVE users see, and for Verified / Warning also why:
+ * - the admin's own published decision: "approved by you" / "blocked by you";
+ * - another place's block: "blocked by an admin";
+ * - any other Warning (a trusted name with a different access point, security, made-up address or odd signal):
+ *   "possible evil twin", the same words as everywhere in WAVE.
+ */
+private fun verdictLabel(network: NetworkUi, decision: DraftStatus, blockedBy: List<String> = emptyList()): String = when {
+    decision == DraftStatus.APPROVED && network.verdict == Verdict.VERIFIED -> "Verified · approved by you"
+    network.verdict != Verdict.WARNING -> network.verdict.style().label
+    decision == DraftStatus.BLOCKED -> "Warning · blocked by you"
+    WarningReason.BLOCKED_BY_ADMIN in network.reasons ->
+        if (blockedBy.isEmpty()) "Warning · blocked by an admin" else "Warning · blocked by ${blockedBy.joinToString(" and ")}"
+    else -> "Warning · possible evil twin"
+}
+
+@Composable
+private fun SmallPill(text: String, fg: Color, bg: Color, border: Color? = null) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = fg,
+        modifier = Modifier
+            .background(bg, WaveShapes.pill)
+            .then(if (border != null) Modifier.border(1.dp, border, WaveShapes.pill) else Modifier)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+}
+
+/** What the dot colours mean (the registry check, as on Nearby Networks). */
+@Composable
+private fun Legend(modifier: Modifier = Modifier) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(Spacing.m), verticalAlignment = Alignment.CenterVertically) {
+        listOf(Verdict.VERIFIED, Verdict.UNKNOWN, Verdict.WARNING).forEach { v ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(10.dp).background(dotColor(v), CircleShape))
+                Spacer(Modifier.width(4.dp))
+                Text(v.style().label, style = MaterialTheme.typography.labelMedium, color = Navy900)
+            }
         }
     }
 }
@@ -282,20 +441,49 @@ private fun rememberSweepAngle(): State<Float> {
 
 /** Name + "Verified · Strong" and a blue "Scan" pill that opens the network's check. */
 @Composable
-private fun RadarRow(network: NetworkUi, onScan: () -> Unit) {
+private fun RadarRow(
+    network: NetworkUi,
+    onScan: () -> Unit,
+    decision: DraftStatus = DraftStatus.NEW,
+    highlighted: Boolean = false,
+    /** The lists that block this network, by name (when it's blocked by someone else's list). */
+    blockedBy: List<String> = emptyList(),
+) {
     val style = network.verdict.style()
-    WaveCard(Modifier.fillMaxWidth(), color = Color.White, shape = RoundedCornerShape(18.dp), padding = 0.dp) {
+    val shape = RoundedCornerShape(18.dp)
+    WaveCard(
+        Modifier.fillMaxWidth().then(if (highlighted) Modifier.border(2.dp, Blue700, shape) else Modifier),
+        color = Color.White,
+        shape = shape,
+        padding = 0.dp,
+    ) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = Spacing.l, end = Spacing.s),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
-                FitText(network.ssid, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = Navy900)
-                Text(
-                    "${style.label} · ${signalQuality(network.signal).label} · ${network.signal} dBm",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Slate600,
+                FitText(
+                    network.ssid,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                    color = Navy900,
                 )
+                Spacer(Modifier.height(3.dp))
+                // One label per network: what WAVE users see (same colour as its dot and the legend). The admin's
+                // decision appears only while it isn't published yet; once published, the label already shows it.
+                val unpublished = when (decision) {
+                    DraftStatus.APPROVED -> if (network.verdict != Verdict.VERIFIED) "Approved · publish to apply" else null
+                    DraftStatus.BLOCKED -> if (network.verdict != Verdict.WARNING) "Blocked · publish to apply" else null
+                    DraftStatus.NEW -> null
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SmallPill(verdictLabel(network, decision, blockedBy), style.fg, style.bg)
+                    Text("${signalQuality(network.signal).label} · ${network.signal} dBm", style = MaterialTheme.typography.bodySmall, color = Slate600)
+                }
+                if (unpublished != null) {
+                    Spacer(Modifier.height(4.dp))
+                    val d = decision.style()
+                    SmallPill(unpublished, d.fg, Color.White, border = d.fg)
+                }
             }
             Spacer(Modifier.width(Spacing.s))
             Box(
@@ -334,3 +522,11 @@ private fun RadarLoadingPreview() = PreviewOf(RadarUiState.Loading)
 @Preview(showSystemUi = true, name = "Needs permission")
 @Composable
 private fun RadarPermissionPreview() = PreviewOf(RadarUiState.NeedsPermission)
+
+/**
+ * Radar dot colours. Unknown uses a bright yellow: the amber text colour (UnknownFg) looks brown as a small dot.
+ * Text and pills keep the darker amber for contrast; the dots sit on a white ring, and the legend names each colour.
+ */
+private fun dotColor(v: Verdict): Color = if (v == Verdict.UNKNOWN) UnknownDot else v.style().fg
+
+private val UnknownDot = Color(0xFFF5B800)

@@ -8,6 +8,7 @@ import android.os.CancellationSignal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.example.wave.ui.components.WaveAlertDialog
 import androidx.compose.ui.tooling.preview.Preview
 import com.example.wave.data.admin.PublishOutcome
 import com.example.wave.ui.components.WaveTextButton
@@ -75,12 +76,13 @@ suspend fun Context.confirmWithScreenLock(title: String, subtitle: String): Bool
 @Composable
 fun PublishConfirmDialog(placeName: String, networks: Int, blocked: Int, onPublish: () -> Unit, onDismiss: () -> Unit) {
     val what = (if (networks == 1) "1 network" else "$networks networks") + " and $blocked blocked"
-    AlertDialog(
+    WaveAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Publish to $placeName?") },
-        text = { Text("Publish $what to $placeName? Phones will use this list. You'll confirm with your fingerprint or screen lock.") },
-        confirmButton = { WaveTextButton("Publish", onClick = onPublish) },
-        dismissButton = { WaveTextButton("Cancel", onClick = onDismiss) },
+        title = "Publish to $placeName?",
+        text = "Publish $what to $placeName? Phones will use this list. You'll confirm with your fingerprint or screen lock.",
+        confirmText = "Publish",
+        onConfirm = onPublish,
+        dismissText = "Cancel",
     )
 }
 

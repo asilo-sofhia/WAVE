@@ -246,8 +246,10 @@ def validate_registry(data: bytes) -> tuple[dict, list[str], list[str]]:
 
     networks = reg.get("networks")
     seen_bssids: dict[str, str] = {}
-    if not isinstance(networks, list) or not networks:
-        errors.append("networks: must be a non-empty list")
+    # The campus registry needs at least one network. A place registry may have none: a place that withdraws its
+    # list (Clear list) or only blocks look-alikes (CONTRACT §7).
+    if not isinstance(networks, list) or (not networks and "place_id" not in reg):
+        errors.append("networks: must be a non-empty list" if "place_id" not in reg else "networks: must be a list")
         networks = []
     for n_i, net in enumerate(networks):
         where = f"networks[{n_i}]"
@@ -259,6 +261,17 @@ def validate_registry(data: bytes) -> tuple[dict, list[str], list[str]]:
             errors.append(f"{where}.ssid: 1-32 bytes required")
         if not isinstance(net.get("security"), str) or net.get("security") not in SECURITY_VALUES:
             errors.append(f"{where}.security: must be one of {sorted(SECURITY_VALUES)}")
+        # Optional: this network's own providers (else campus_asns apply to it).
+        if "asns" in net:
+            n_asns = net["asns"]
+            if not isinstance(n_asns, list):
+                errors.append(f"{where}.asns: must be a list (or left out)")
+            else:
+                for i, a in enumerate(n_asns):
+                    if not isinstance(a, dict) or not isinstance(a.get("asn"), int) or a["asn"] <= 0:
+                        errors.append(f"{where}.asns[{i}]: needs an integer 'asn' > 0")
+                    elif not isinstance(a.get("name"), str):
+                        errors.append(f"{where}.asns[{i}].name: string required")
         aps = net.get("aps")
         if not isinstance(aps, list) or not aps:
             errors.append(f"{where}.aps: must be a non-empty list")

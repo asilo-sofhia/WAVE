@@ -5,6 +5,19 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import com.example.wave.ui.theme.Navy900
+import com.example.wave.ui.theme.Danger
+import com.example.wave.ui.theme.Blue700
+import com.example.wave.ui.components.WaveTextButton
+import com.example.wave.ui.components.WaveAlertDialog
+import com.example.wave.model.WaveyMood
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -35,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.wave.R
 import com.example.wave.data.admin.DraftAp
+import com.example.wave.model.NetworkUi
 import com.example.wave.data.admin.DraftSource
 import com.example.wave.data.admin.RegistryDraft
 import com.example.wave.verify.CertResult
@@ -52,6 +66,7 @@ import com.example.wave.model.Registry
 import com.example.wave.model.SecurityType
 import com.example.wave.model.WifiBand
 import com.example.wave.ui.components.SecondaryButton
+import com.example.wave.ui.components.PrimaryButton
 import com.example.wave.ui.components.WaveBackground
 import com.example.wave.ui.components.WaveTopBar
 import com.example.wave.ui.screens.waveViewModel
@@ -81,6 +96,10 @@ class SurveyViewModel(
     private val currentRegistry: () -> Registry?,
     private val exitPath: ExitPathFetcher?,
     private val publisher: PlacePublisher? = null,
+    /** After a successful publish: fetch the lists again, so this phone shows the new verdicts right away. */
+    private val onPublished: suspend () -> Unit = {},
+    /** The access point this phone is connected to right now, or null. Detect saves the provider onto its network. */
+    private val connectedBssid: () -> String? = { null },
 ) : ViewModel() {
     val draft: StateFlow<RegistryDraft?> = draftStore.draft
 
@@ -100,25 +119,35 @@ class SurveyViewModel(
     fun setBuilding(bssids: List<String>, building: String) =
         viewModelScope.launch { draftStore.update { it.withBuilding(bssids, building) } }
 
-    fun clear() = viewModelScope.launch {
-        draftStore.clear(currentRegistry())
-        say("The list is empty.")
+    /** Opening a network's sheet starts without an older network's Detect result. */
+    fun clearProviderMessage() {
+        _actions.value = _actions.value.copy(providerMessage = null)
     }
 
-    /** Asks the WAVE server which provider this Wi-Fi exits through. Must be on campus Wi-Fi. */
-    fun detectProvider() {
-        val fetcher = exitPath ?: return say("Turn on Real Wi-Fi in the demo menu to detect the provider.")
+    /**
+     * Detect internet provider in a network's sheet: asks the WAVE server which provider this connection exits through
+     * and saves it on that network, replacing an earlier one (the admin asked, so a wrong provider can be fixed).
+     * The phone must be connected to that network. Detection also runs by itself (ProviderAutoDetect) for networks
+     * without a provider.
+     */
+    fun detectProvider(ssid: String, bssids: List<String>) {
+        val fetcher = exitPath ?: return sayProvider("Turn on Real Wi-Fi in the demo menu to detect the provider.")
         if (_actions.value.detecting) return
+        val bssid = connectedBssid()?.lowercase()
+        if (bssid == null || bssid !in bssids.map { it.lowercase() }) return sayProvider("Connect this phone to $ssid first, then tap Detect.")
         viewModelScope.launch {
-            _actions.value = AdminActionsUi(detecting = true, message = "Asking the WAVE server…")
+            _actions.value = _actions.value.copy(detecting = true, providerMessage = "Asking the WAVE server…")
             val text = try {
                 val answer = withTimeoutOrNull(30_000) { fetcher.fetch() }
                 when {
-                    answer == null -> "No answer within 30 s."
+                    answer == null -> "No answer within 30 s. Try again."
                     answer.asn == null -> "The server couldn't tell the provider: ${answer.note ?: "no reason given"}"
+                    // Still on the same Wi-Fi? Otherwise the answer may be another network's provider.
+                    connectedBssid()?.lowercase() != bssid -> "The Wi-Fi changed while checking. Reconnect to $ssid and try again."
                     else -> {
-                        draftStore.update { it.withCampusAsn(CampusAsn(answer.asn, answer.asName ?: "AS${answer.asn}")) }
-                        "Added AS${answer.asn} (${answer.asName ?: "unknown name"}). Do this on campus Wi-Fi only."
+                        val asn = CampusAsn(answer.asn, answer.asName ?: "AS${answer.asn}")
+                        draftStore.update { it.withNetworkAsn(bssid, asn) ?: it }
+                        "$ssid uses ${providerName(asn)}."
                     }
                 }
             } catch (e: CancellationException) {
@@ -126,8 +155,22 @@ class SurveyViewModel(
             } catch (e: Exception) {
                 "No answer: ${e.message ?: e.javaClass.simpleName}"
             }
-            _actions.value = AdminActionsUi(detecting = false, message = text)
+            _actions.value = _actions.value.copy(detecting = false, providerMessage = text)
         }
+    }
+
+    private fun sayProvider(text: String) {
+        _actions.value = _actions.value.copy(providerMessage = text)
+    }
+
+    /** Approve instead (Blocked tab): approves the radios seen nearby and takes the network's other radios off the block list. */
+    fun approveInstead(aps: List<DraftAp>, bssids: List<String>) = viewModelScope.launch {
+        draftStore.update { d -> d.removeAll(bssids.filter { b -> aps.none { it.bssid == b } }).approve(aps) }
+    }
+
+    fun clear() = viewModelScope.launch {
+        draftStore.clear(currentRegistry())
+        say("The list is empty.")
     }
 
     /** Saves the lists as registry.json (CONTRACT §2, unsigned) to the file the admin picked. */
@@ -152,11 +195,20 @@ class SurveyViewModel(
      * Publish from the phone: [unlock] shows the system prompt (fingerprint / screen lock), then the list is signed
      * with the admin key and uploaded. One more unlock if the first one ran out before signing.
      */
-    fun publishToServer(placeName: String, unlock: suspend () -> Boolean) = viewModelScope.launch {
+    /**
+     * Clear list for a place admin: publishes an EMPTY list (after the unlock), and only then empties this phone's list.
+     * Cancelled or failed: nothing changes, here or for WAVE users.
+     */
+    fun clearAndPublish(placeName: String, unlock: suspend () -> Boolean) {
+        val current = draftStore.draft.value ?: return
+        publishToServer(placeName, RegistryDraft.empty(current.baseVersion).copy(publishedKey = current.publishedKey), unlock)
+    }
+
+    fun publishToServer(placeName: String, override: RegistryDraft? = null, unlock: suspend () -> Boolean) = viewModelScope.launch {
         val p = publisher ?: return@launch
-        val d = draftStore.draft.value ?: return@launch
+        val d = override ?: draftStore.draft.value ?: return@launch
         if (_actions.value.publishing) return@launch
-        _actions.value = _actions.value.copy(publishing = true, message = null)
+        _actions.value = _actions.value.copy(publishing = true, message = null, publishResult = null)
         // Ask the server for the version first (it may need a minute to wake), THEN unlock: the 30 s unlock is
         // spent only on signing and uploading.
         val outcome: PublishOutcome = when (val step = p.prepare(d)) {
@@ -172,9 +224,23 @@ class SurveyViewModel(
         }
         val published = outcome as? PublishOutcome.Answered
         if (published?.answer?.result == "STORED") {
-            draftStore.update { it.copy(baseVersion = maxOf(it.baseVersion, published.version)) }
+            // Remember what went out (the list as it was when publishing started), so the Publish page can say "up to date".
+            draftStore.update { now ->
+                // Clear list: this phone's list becomes the empty one that was just published.
+                val base = if (override != null) d else now
+                base.copy(baseVersion = maxOf(now.baseVersion, published.version), publishedKey = d.contentKey())
+            }
+            runCatching { onPublished() }
         }
-        _actions.value = _actions.value.copy(publishing = false, message = publishMessage(outcome, placeName))
+        // Shown as a popup (with Wavey), not a line of text.
+        _actions.value = _actions.value.copy(
+            publishing = false,
+            publishResult = publishResult(outcome, publishMessage(outcome, placeName), cleared = d.approved.isEmpty() && d.blocked.isEmpty()),
+        )
+    }
+
+    fun dismissPublishResult() {
+        _actions.value = _actions.value.copy(publishResult = null)
     }
 
     private fun say(text: String) {
@@ -191,6 +257,7 @@ fun SurveyRoute(
     onOpenRadar: () -> Unit,
     initialTab: AdminTab = AdminTab.APPROVED,
     onNeedAdmin: () -> Unit = {},
+    onContinue: () -> Unit = {},
 ) {
     val saved by container.savedPlaces.state.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { container.savedPlaces.refresh() } // an ID card can expire while the app is open
@@ -209,16 +276,12 @@ fun SurveyRoute(
             { container.registryRepository.state.value.registryOrNull },
             container.exitPathFetcher,
             session?.let { container.placePublisher(it) },
+            container.placeListsSync,
+            { container.scanRepository.connection.value?.bssid },
         )
     }
     val draft by vm.draft.collectAsStateWithLifecycle()
     val actions by vm.actions.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val resolver = context.contentResolver
-    val placeName = (admin as? AdminStatus.Enrolled)?.takeIf { it.validity == CertResult.VALID }?.cert?.placeName
-    val saveAs = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) vm.publish(resolver, uri)
-    }
     ManageRegistryScreen(
         draft = draft,
         actions = actions,
@@ -228,15 +291,11 @@ fun SurveyRoute(
         onBlock = { bssids, ssid, reason -> vm.blockAll(bssids, ssid, reason) },
         onSaveBuilding = { bssids, building -> vm.setBuilding(bssids, building) },
         onDetectProvider = vm::detectProvider,
-        onPublish = { saveAs.launch("registry.json") },
-        onClear = { vm.clear() },
+        onOpenDetails = vm::clearProviderMessage,
+        lookup = container.scanRepository::findNetwork,
+        onApprove = { aps, bssids -> vm.approveInstead(aps, bssids) },
+        onContinue = onContinue,
         initialTab = initialTab,
-        adminLabel = placeHeader(admin),
-        adminReady = admin.adminLabel() != null,
-        publishTo = placeName,
-        onPublishToServer = {
-            if (placeName != null) vm.publishToServer(placeName) { context.confirmWithScreenLock("Publish Wi-Fi list", placeName) }
-        },
     )
 }
 
@@ -249,87 +308,156 @@ fun ManageRegistryScreen(
     onBack: () -> Unit,
     onOpenRadar: () -> Unit,
     onRemove: (bssids: List<String>) -> Unit,
-    onDetectProvider: () -> Unit,
-    onPublish: () -> Unit,
-    onClear: () -> Unit,
-    /** Names the logged-in place; green only when [adminReady] (a valid ID card). */
-    adminLabel: String? = null,
-    adminReady: Boolean = true,
-    /** The place to publish to (valid ID card), or null: Publish then saves a file. */
-    publishTo: String? = null,
-    onPublishToServer: () -> Unit = {},
+    /** Continue to publish: opens the Publish page. */
+    onContinue: () -> Unit,
     modifier: Modifier = Modifier,
     initialTab: AdminTab = AdminTab.APPROVED,
     onBlock: (bssids: List<String>, ssid: String, reason: String) -> Unit = { _, _, _ -> },
     onSaveBuilding: (bssids: List<String>, building: String) -> Unit = { _, _ -> },
+    onDetectProvider: (ssid: String, bssids: List<String>) -> Unit = { _, _ -> },
+    onOpenDetails: () -> Unit = {},
+    lookup: (bssid: String) -> NetworkUi? = { null },
+    onApprove: (aps: List<DraftAp>, bssids: List<String>) -> Unit = { _, _ -> },
 ) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     var editing by remember { mutableStateOf<EditingEntry?>(null) }
-    val listState = rememberLazyListState()
-    // Each tab starts at the top (otherwise the list keeps the other tab's scroll and hides the entries).
-    LaunchedEffect(tab) { listState.scrollToItem(0) }
+    // Select mode: tick several networks, then Unblock / Remove them together. Keys are each card's BSSIDs.
+    var selecting by rememberSaveable { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var confirmBulk by remember { mutableStateOf(false) }
+    fun stopSelecting() { selecting = false; selected = emptySet() }
 
     Column(modifier.fillMaxSize()) {
         WaveTopBar(title = "Manage registry", onBack = onBack)
-        if (adminLabel != null) {
-            Text(
-                adminLabel,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (adminReady) VerifiedFg else Slate600,
-                modifier = Modifier.padding(horizontal = Spacing.gutter).padding(bottom = Spacing.s),
-            )
-        }
         if (draft == null) {
             Box(Modifier.fillMaxWidth().padding(top = Spacing.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             return@Column
         }
-        LazyColumn(
-            Modifier.fillMaxWidth().weight(1f).padding(horizontal = Spacing.gutter),
-            state = listState,
-            verticalArrangement = Arrangement.spacedBy(Spacing.s),
-            contentPadding = PaddingValues(bottom = Spacing.xl),
-        ) {
-            item(key = "tabs") {
-                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-                    FilterChip(tab == AdminTab.APPROVED, onClick = { tab = AdminTab.APPROVED }, label = { Text("Approved (${draft.approved.size})") })
-                    FilterChip(tab == AdminTab.BLOCKED, onClick = { tab = AdminTab.BLOCKED }, label = { Text("Blocked (${draft.blocked.size})") })
-                }
-            }
-            when (tab) {
-                AdminTab.APPROVED -> {
-                    val groups = approvedGroups(draft)
-                    if (groups.isEmpty()) item(key = "empty-a") { EmptyNote("Nothing approved yet. Open the Wi-Fi radar, tap Scan on a network, then Approve.") }
-                    items(groups, key = { "a-" + it.ssid + "|" + it.security }) { g ->
-                        NetworkEntryRow(
-                            title = g.ssid,
-                            detail = listOfNotNull(
-                                g.security.label,
-                                apCount(g.aps.size),
-                                g.aps.firstOrNull()?.building?.takeIf { it.isNotBlank() },
-                            ).joinToString(" · "),
-                            status = DraftStatus.APPROVED,
-                            onEdit = { editing = EditingEntry.Approved(g) },
+        // One card per access point, so each can be removed / unblocked on its own.
+        val approved = approvedCards(draft)
+        val blocked = blockedCards(draft)
+        // Same layout as Your places: the lists in the sky panel, the two actions at its bottom.
+        AdminPanel {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+                TwoTabToggle(
+                    rightSelected = tab == AdminTab.BLOCKED,
+                    left = "Approved (${approved.size})",
+                    right = "Blocked (${blocked.size})",
+                    onPick = { tab = if (it) AdminTab.BLOCKED else AdminTab.APPROVED; stopSelecting() },
+                )
+                val cards: List<List<String>> = if (tab == AdminTab.APPROVED) approved.map { it.bssids } else blocked.map { it.bssids }
+                val keys = cards.map { it.joinToString(",") }
+                if (selecting) {
+                    // Select all and how many are ticked (Cancel at the bottom leaves select mode).
+                    val all = keys.isNotEmpty() && selected.containsAll(keys)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .toggleable(value = all, role = Role.Checkbox, onValueChange = { selected = if (all) emptySet() else keys.toSet() })
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = all, onCheckedChange = null)
+                            Spacer(Modifier.width(Spacing.s))
+                            Text(
+                                if (selected.isEmpty()) "Select all" else "${selected.size} selected",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Navy900,
+                            )
+                        }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (tab == AdminTab.APPROVED) "Your place's real networks. WAVE users see them as Verified."
+                            else "Networks that aren't yours. WAVE users are warned about them.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Slate600,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (keys.isNotEmpty()) WaveTextButton("Select", onClick = { selecting = true })
                     }
                 }
-                AdminTab.BLOCKED -> {
-                    val groups = blockedGroups(draft)
-                    if (groups.isEmpty()) item(key = "empty-b") { EmptyNote("Nothing blocked yet. Open the Wi-Fi radar, tap Scan on a network, then Block.") }
-                    items(groups, key = { "b-" + it.ssid }) { g ->
-                        NetworkEntryRow(
-                            title = g.ssid.ifEmpty { "Hidden network" },
-                            detail = "${apCount(g.bssids.size)} · ${g.reason}",
-                            status = DraftStatus.BLOCKED,
-                            onEdit = { editing = EditingEntry.Blocked(g) },
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                    when (tab) {
+                        AdminTab.APPROVED -> {
+                            if (approved.isEmpty()) EmptyNote("Nothing approved yet. Open the Wi-Fi radar, tap Scan on a network, then Approve.")
+                            approved.forEach { g ->
+                                NetworkEntryRow(
+                                    title = g.ssid,
+                                    detail = g.aps.single().let { ap ->
+                                        listOfNotNull(ap.bssid, ap.band.label, ap.building.takeIf { it.isNotBlank() }).joinToString(" · ")
+                                    },
+                                    status = DraftStatus.APPROVED,
+                                    onEdit = { onOpenDetails(); editing = EditingEntry.Approved(g) },
+                                    provider = providerLabel(providerRow(draft, g)),
+                                    selected = if (selecting) key(g.bssids) in selected else null,
+                                    onToggle = { selected = selected.toggle(key(g.bssids)) },
+                                    onLongPress = { selecting = true; selected = setOf(key(g.bssids)) },
+                                )
+                            }
+                        }
+                        AdminTab.BLOCKED -> {
+                            if (blocked.isEmpty()) EmptyNote("Nothing blocked yet. Open the Wi-Fi radar, tap Scan on a network, then Block.")
+                            blocked.forEach { g ->
+                                NetworkEntryRow(
+                                    title = g.ssid.ifEmpty { "Hidden network" },
+                                    detail = "${g.bssids.single()} · ${g.reason}",
+                                    status = DraftStatus.BLOCKED,
+                                    onEdit = { editing = EditingEntry.Blocked(g) },
+                                    selected = if (selecting) key(g.bssids) in selected else null,
+                                    onToggle = { selected = selected.toggle(key(g.bssids)) },
+                                    onLongPress = { selecting = true; selected = setOf(key(g.bssids)) },
+                                )
+                            }
+                        }
                     }
                 }
             }
-            item(key = "add") {
-                SecondaryButton("Add from Wi-Fi radar", onClick = onOpenRadar, icon = R.drawable.ic_radar, modifier = Modifier.padding(top = Spacing.s))
+            if (selecting) {
+                // While selecting, the bottom holds the one action for the ticked networks.
+                val label = if (tab == AdminTab.APPROVED) "Remove" else "Unblock"
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                    SecondaryButton("Cancel", onClick = { stopSelecting() }, modifier = Modifier.weight(1f))
+                    PrimaryButton(
+                        if (selected.isEmpty()) label else "$label (${selected.size})",
+                        onClick = { confirmBulk = true },
+                        enabled = selected.isNotEmpty(),
+                        containerColor = if (tab == AdminTab.APPROVED) Danger else Blue700,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                    SecondaryButton("Add from Wi-Fi radar", onClick = onOpenRadar, icon = R.drawable.ic_radar)
+                    PrimaryButton("Continue to publish", onClick = onContinue)
+                }
             }
-            item(key = "actions") { AdminActionsCard(draft, actions, onDetectProvider, onPublish, onClear, publishTo, onPublishToServer) }
         }
+    }
+    if (confirmBulk) {
+        val n = selected.size
+        val what = if (n == 1) "1 network" else "$n networks"
+        val removing = tab == AdminTab.APPROVED
+        WaveAlertDialog(
+            onDismissRequest = { confirmBulk = false },
+            title = if (removing) "Remove $what from the list?" else "Unblock $what?",
+            text = if (removing) {
+                "Once you publish your list, WAVE users will no longer see ${if (n == 1) "it" else "them"} as Verified."
+            } else {
+                "Once you publish your list, WAVE users will no longer be warned about ${if (n == 1) "it" else "them"}."
+            },
+            confirmText = if (removing) "Remove" else "Unblock",
+            onConfirm = {
+                confirmBulk = false
+                onRemove(selected.flatMap { it.split(",") })
+                stopSelecting()
+            },
+            dismissText = "Cancel",
+            mood = WaveyMood.NORMAL,
+            destructive = removing,
+        )
     }
     editing?.let { entry ->
         EditEntrySheet(
@@ -338,34 +466,39 @@ fun ManageRegistryScreen(
             onSaveBuilding = { bssids, building -> onSaveBuilding(bssids, building); editing = null },
             onBlock = { bssids, ssid, reason -> onBlock(bssids, ssid, reason); editing = null },
             onRemove = { bssids -> onRemove(bssids); editing = null },
+            detecting = actions.detecting,
+            providerMessage = actions.providerMessage,
+            onDetectProvider = { ssid, _ ->
+                val network = (entry as? EditingEntry.Approved)?.group
+                onDetectProvider(ssid, draft?.approved.orEmpty().filter { it.ssid == network?.ssid && it.security == network.security }.map { it.bssid })
+            },
+            lookup = lookup,
+            onApprove = { aps, bssids -> onApprove(aps, bssids); editing = null },
+            // Live from the draft, so an auto-detected provider shows up while the sheet is open.
+            provider = (entry as? EditingEntry.Approved)?.let { e -> draft?.let { providerLabel(providerRow(it, e.group)) } },
         )
     }
 }
+
+/** A card's key for selection: its access point addresses. */
+private fun key(bssids: List<String>) = bssids.joinToString(",")
+
+private fun Set<String>.toggle(k: String) = if (k in this) this - k else this + k
 
 private fun apCount(n: Int) = if (n == 1) "1 access point" else "$n access points"
 
 // ---- Previews: approved, blocked, empty, loading ----
 
 @Composable
-private fun PreviewOf(
-    draft: RegistryDraft?,
-    tab: AdminTab = AdminTab.APPROVED,
-    actions: AdminActionsUi = AdminActionsUi(),
-    publishTo: String? = null,
-) = WAVETheme {
-    WaveBackground {
-        ManageRegistryScreen(
-            draft, actions, {}, {}, {}, {}, {}, {}, initialTab = tab,
-            adminLabel = publishTo?.let { "Admin · $it" }, publishTo = publishTo,
-        )
-    }
+private fun PreviewOf(draft: RegistryDraft?, tab: AdminTab = AdminTab.APPROVED) = WAVETheme {
+    WaveBackground { ManageRegistryScreen(draft, AdminActionsUi(), {}, {}, {}, {}, initialTab = tab) }
 }
 
 private val previewDraft = RegistryDraft(
     baseVersion = 1,
     campusAsns = listOf(CampusAsn(9299, "PLDT")),
     approved = listOf(
-        DraftAp("00:1a:2b:00:00:01", "BATSTATEU-ICT", SecurityType.WPA2_PERSONAL, WifiBand.GHZ_5, 36, "Library", -85, -30, DraftSource.SURVEYED),
+        DraftAp("00:1a:2b:00:00:01", "BATSTATEU-ICT", SecurityType.WPA2_PERSONAL, WifiBand.GHZ_5, 36, "Library", -85, -30, DraftSource.SURVEYED, listOf(CampusAsn(4775, "GLOBE-TELECOM-AS - Globe Telecoms"))),
         DraftAp("00:1a:2b:00:00:02", "BATSTATEU-ICT", SecurityType.WPA2_PERSONAL, WifiBand.GHZ_2_4, 6, "Library", -85, -30, DraftSource.SURVEYED),
     ),
     blocked = listOf(BlockedAp("6a:3f:00:11:22:9c", "BSU Free WiFi", "Blocked on the admin scan")),
@@ -382,33 +515,6 @@ private fun ManageBlockedPreview() = PreviewOf(previewDraft, AdminTab.BLOCKED)
 @Preview(showSystemUi = true, name = "Empty")
 @Composable
 private fun ManageEmptyPreview() = PreviewOf(RegistryDraft.empty(1))
-
-@Preview(showSystemUi = true, name = "Admin: publish to place", heightDp = 1600)
-@Composable
-private fun ManageAdminPreview() = PreviewOf(previewDraft, publishTo = "WAVE Test")
-
-@Preview(showSystemUi = true, name = "Admin: publishing", heightDp = 1600)
-@Composable
-private fun ManagePublishingPreview() = PreviewOf(previewDraft, actions = AdminActionsUi(publishing = true), publishTo = "WAVE Test")
-
-@Preview(showSystemUi = true, name = "Admin: published", heightDp = 1600)
-@Composable
-private fun ManagePublishedPreview() = PreviewOf(
-    previewDraft,
-    actions = AdminActionsUi(message = "Published version 2 to WAVE Test. Phones get it on their next update."),
-    publishTo = "WAVE Test",
-)
-
-@Preview(showSystemUi = true, name = "Waiting for ID card")
-@Composable
-private fun ManageWaitingPreview() = WAVETheme {
-    WaveBackground {
-        ManageRegistryScreen(
-            previewDraft, AdminActionsUi(), {}, {}, {}, {}, {}, {},
-            adminLabel = "universe2 · Waiting for ID card", adminReady = false,
-        )
-    }
-}
 
 @Preview(showSystemUi = true, name = "Loading")
 @Composable

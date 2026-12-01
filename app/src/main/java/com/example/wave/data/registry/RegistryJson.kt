@@ -57,6 +57,7 @@ object RegistryJson {
             ssid = ssid,
             security = requireNotNull(SecurityMapping.fromContract(security)) { "$ssid: unknown security '$security'" },
             aps = n.getJSONArray("aps").objects().map { ap(ssid, it) },
+            asns = n.optJSONArray("asns")?.objects()?.map { CampusAsn(it.getInt("asn"), it.getString("name")) }.orEmpty(),
         )
     }
 
